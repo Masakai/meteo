@@ -40,7 +40,8 @@ def write_mp4_clip_ffmpeg(
 
     入力フレームはすべて1回ずつ、受け取った順にfpsのCFRで書き出す。
     fpsは非整数でもよい。1フレームの長さがトラックの時間単位（1/15360秒）の
-    整数倍になるよう 15360/d に丸める（誤差は0.03%以下）。整数倍でないと
+    整数倍になるよう 15360/d に丸める（誤差は 0.5×fps/15360 以下で、10fpsで0.03%、
+    30fpsで0.1%）。整数倍でないと
     フレームごとの長さが1単位ずつ揺れ、厳密なCFRにならない。
     """
     width, height = size
@@ -170,23 +171,56 @@ def sanitize_fps(value: Optional[float], default: float = 30.0) -> float:
     return fps
 
 
-# 再配置で脱落した入力フレームの割合がこれを超えたら警告する。
-def clip_fps_from_frames(frames: List[Tuple[float, np.ndarray]], default: float) -> float:
-    """クリップの再生fpsを「フレーム数 ÷ 先頭から末尾までの経過時間」で決める
+# クリップ内の欠落とみなすフレーム間隔の下限。普段の間隔（中央値）の
+# CLIP_GAP_FACTOR倍とこの秒数の大きい方を超えたら欠落とする。PTSの癖による
+# 100〜200msの揺れは欠落扱いしない。下限はCaptureClockが受信時刻で代用した
+# 束（間隔が数ms）で中央値が極端に小さくなった場合の歯止めでもある。
+CLIP_GAP_FACTOR = 3.0
+CLIP_GAP_MIN_SECONDS = 0.5
 
-    フレームはすべて1回ずつ書き出すため、再生時間が実時間と一致するfpsは
-    この平均値になる。フレーム時刻はCaptureClockによる撮影時刻で、束到着の
-    影響を受けない。2026-09-17以前の失敗はフレーム間隔の中央値を使ったことに
-    よる（間隔が偏ると中央値は平均を表さない）。平均はその影響を受けない。
 
-    時刻が2枚分そろわない・経過時間が0以下・値が実用範囲外のときはdefaultを返す。
+def plan_clip_frames(
+    frames: List[Tuple[float, np.ndarray]], default: float
+) -> Tuple[float, List[int]]:
+    """クリップの再生fpsと、各フレームを何回書き出すかを決める
+
+    届いたフレームはすべて1回ずつ書き出す。ただしカメラやWi-Fiの停滞で本当に
+    フレームが欠けた区間（間隔が欠落の閾値を超える）だけは、直前のフレームを
+    繰り返して欠落の時間を埋める（その間は静止して見える）。
+
+    再生fpsは欠落以外の間隔の平均（間隔の数 ÷ 間隔の合計）。欠落区間を平均に
+    含めると、欠落の前後が実際より遅く再生される（3.6秒の欠落を含む6.5秒の
+    クリップで0.46倍速、2026-10-11レビュー）。2026-09-17以前の失敗は間隔の
+    中央値をfpsにしたことによる（間隔が偏ると中央値は平均を表さない）。
+    中央値は欠落の検出にだけ使う。
+
+    時刻はCaptureClockによる撮影時刻である。2枚未満・平均が求まらない・値が
+    実用範囲外のときは、defaultのfpsで全フレームを1回ずつ書き出す。
+
+    戻り値は (再生fps, フレームごとの書き出し回数)。
     """
+    fallback = sanitize_fps(default, default=30.0)
+    repeats = [1] * len(frames)
     if len(frames) < 2:
-        return sanitize_fps(default, default=30.0)
-    span = frames[-1][0] - frames[0][0]
-    if span <= 0:
-        return sanitize_fps(default, default=30.0)
-    return sanitize_fps((len(frames) - 1) / span, default=sanitize_fps(default, default=30.0))
+        return fallback, repeats
+
+    intervals = np.diff([t for t, _ in frames])
+    positive = intervals[intervals > 0]
+    if positive.size == 0:
+        return fallback, repeats
+
+    gap_threshold = max(CLIP_GAP_FACTOR * float(np.median(positive)), CLIP_GAP_MIN_SECONDS)
+    normal = intervals[intervals <= gap_threshold]
+    if normal.size == 0 or normal.sum() <= 0:
+        return fallback, repeats
+    fps = sanitize_fps(normal.size / float(normal.sum()), default=0.0)
+    if fps == 0.0:
+        return fallback, repeats
+
+    for i, interval in enumerate(intervals):
+        if interval > gap_threshold:
+            repeats[i] = max(1, int(round(interval * fps)))
+    return fps, repeats
 
 
 def probe_rtsp_endpoint(url: str, timeout: float = 3.0) -> str:
@@ -333,7 +367,7 @@ class CaptureClock:
 
     受信時刻（cap.read()が返った時刻）は撮影時刻に比例しない。2026-10-11の
     実測では、夜間のcamera3でフレームが数ms以内に2〜3枚まとめて届き、
-    受信時刻で再配置したクリップは入力の33〜70%を捨て、最長1.9秒静止した。
+    受信時刻で再配置したv3.17.5のクリップは入力の33〜70%を捨て、最長1.9秒静止した。
     一方、ストリームのPTS（OpenCVのCAP_PROP_POS_MSEC）はカメラが撮影時に
     付けた時刻で、束で届いても50ms格子のまま崩れない。
 
@@ -346,7 +380,7 @@ class CaptureClock:
 
     接続直後に届く束（デコーダが溜めていたフレーム）は、それより速く届く
     フレームがまだないため古さを判定できず、受信時刻とほぼ同じ時刻になる。
-    これは方式上の限界で、再配置ではn_droppedに計上される。
+    これは方式上の限界である。
 
     Tapo C120のPTSは、数フレームに1回、直前と同じ値が付き次のフレームで2格子
     分進む（153000, 153000, 162000 のように。2026-10-11にNVRのgo2rtc経由で確認）。
@@ -1004,18 +1038,25 @@ def save_meteor_event(
 
     height, width = frames[0][1].shape[:2]
 
-    # 届いたフレームをすべて1回ずつ書き出し、再生fpsは平均値にする
-    # （設計書2026-10-11参照。fpsはRTSPネゴシエーション値を既定値に使う）
-    clip_fps = clip_fps_from_frames(frames, default=fps)
+    # 届いたフレームをすべて1回ずつ書き出し、本当に欠けた区間だけ直前のフレームで
+    # 埋める（設計書2026-10-11参照。fpsはRTSPネゴシエーション値を既定値に使う）
+    clip_fps, repeats = plan_clip_frames(frames, default=fps)
+    clip_frames = [item for item, n in zip(frames, repeats) for _ in range(n)]
 
     clip_path = None
     if extract_clips:
         clip_path = output_dir / f"{base_name}.mp4"
-        ok = write_clip_with_fallback(clip_path, frames, fps=clip_fps, size=(width, height))
+        ok = write_clip_with_fallback(clip_path, clip_frames, fps=clip_fps, size=(width, height))
         if not ok:
             print("[WARN] 動画エンコーダの初期化に失敗しました")
             return None
-        print(f"  クリップ: {len(frames)}枚 {clip_fps:.2f}fps ({frames[-1][0] - frames[0][0]:.2f}秒)", flush=True)
+        n_gaps = sum(1 for n in repeats if n > 1)
+        gap_note = f" 欠落{n_gaps}か所を静止で補完(+{len(clip_frames) - len(frames)}枚)" if n_gaps else ""
+        print(
+            f"  クリップ: {len(frames)}枚 {clip_fps:.2f}fps "
+            f"({frames[-1][0] - frames[0][0]:.2f}秒){gap_note}",
+            flush=True,
+        )
 
     composite_end = min(event.end_time + composite_after, end)
     event_frames = ring_buffer.get_range(event.start_time, composite_end)

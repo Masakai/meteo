@@ -6,7 +6,7 @@ from meteor_detector_realtime import (
     CaptureClock,
     make_detection_base_name,
     make_detection_id,
-    clip_fps_from_frames,
+    plan_clip_frames,
     probe_rtsp_endpoint,
     sanitize_fps,
     write_mp4_clip_ffmpeg,
@@ -28,26 +28,46 @@ def _frames(timestamps, size=16):
     ]
 
 
-def test_clip_fps_is_frame_count_over_elapsed_time():
-    """夜間の実効10fps: 11枚・1.0秒なら10fps"""
-    assert clip_fps_from_frames(_frames([i * 0.1 for i in range(11)]), default=20.0) == pytest.approx(10.0)
+def test_plan_clip_writes_every_frame_once_at_mean_fps():
+    """夜間の実効10fps: 11枚・1.0秒なら10fpsで、全フレーム1回ずつ"""
+    fps, repeats = plan_clip_frames(_frames([i * 0.1 for i in range(11)]), default=20.0)
+    assert fps == pytest.approx(10.0)
+    assert repeats == [1] * 11
 
 
-def test_clip_fps_uses_mean_not_median():
+def test_plan_clip_uses_mean_not_median():
     """間隔が0.05/0.05/0.2秒の繰り返しなら平均は10fps（中央値なら20fpsになり2倍速だった）"""
     timestamps = [0.0]
     for i in range(30):
         timestamps.append(timestamps[-1] + (0.2 if i % 3 == 2 else 0.05))
-    assert clip_fps_from_frames(_frames(timestamps), default=20.0) == pytest.approx(10.0)
+    fps, repeats = plan_clip_frames(_frames(timestamps), default=20.0)
+    assert fps == pytest.approx(10.0)
+    assert repeats == [1] * 31  # 0.2秒は欠落の閾値（0.5秒）未満
 
 
-def test_clip_fps_falls_back_to_default_for_degenerate_inputs():
-    assert clip_fps_from_frames([], default=20.0) == 20.0
-    assert clip_fps_from_frames(_frames([1.5]), default=20.0) == 20.0
-    assert clip_fps_from_frames(_frames([1.0, 1.0]), default=20.0) == 20.0          # 経過時間0
-    assert clip_fps_from_frames(_frames([0.0, 0.001, 0.002]), default=20.0) == 20.0  # 1000fps（範囲外）
-    assert clip_fps_from_frames(_frames([0.0, 0.1]), default=0) == pytest.approx(10.0)
-    assert clip_fps_from_frames(_frames([1.0]), default=0) == 30.0                   # 既定値も不正なら30
+def test_plan_clip_fills_real_gap_with_previous_frame():
+    """3.6秒の欠落（2026-10-11 03:16のWestと同じ形）は静止で埋め、前後は実速度のまま
+
+    欠落を平均に含めると前後が0.46倍速のスローになっていた（レビュー指摘12）。
+    """
+    timestamps = [i * 0.1 for i in range(15)]                 # 1.4秒
+    timestamps += [timestamps[-1] + 3.6 + i * 0.1 for i in range(15)]  # 3.6秒欠落して再開
+    fps, repeats = plan_clip_frames(_frames(timestamps), default=20.0)
+
+    assert fps == pytest.approx(10.0)
+    assert repeats[14] == 36            # 欠落直前のフレームが3.6秒分表示される
+    assert repeats[:14] == [1] * 14 and repeats[15:] == [1] * 15
+    duration = sum(repeats) / fps
+    assert duration == pytest.approx(timestamps[-1] - timestamps[0] + 0.1)
+
+
+def test_plan_clip_falls_back_to_default_for_degenerate_inputs():
+    assert plan_clip_frames([], default=20.0) == (20.0, [])
+    assert plan_clip_frames(_frames([1.5]), default=20.0) == (20.0, [1])
+    assert plan_clip_frames(_frames([1.0, 1.0]), default=20.0) == (20.0, [1, 1])        # 経過時間0
+    assert plan_clip_frames(_frames([0.0, 0.001, 0.002]), default=20.0) == (20.0, [1, 1, 1])  # 1000fps（範囲外）
+    assert plan_clip_frames(_frames([0.0, 0.1]), default=0)[0] == pytest.approx(10.0)
+    assert plan_clip_frames(_frames([1.0]), default=0)[0] == 30.0                         # 既定値も不正なら30
 
 
 def test_write_clip_writes_every_frame_once_at_mean_fps(tmp_path):
@@ -59,7 +79,7 @@ def test_write_clip_writes_every_frame_once_at_mean_fps(tmp_path):
 
     timestamps = [i * 0.1003 for i in range(40)]  # 実効9.97fps
     frames = _frames(timestamps)
-    fps = clip_fps_from_frames(frames, default=20.0)
+    fps, _ = plan_clip_frames(frames, default=20.0)
     out = tmp_path / "clip.mp4"
     assert write_mp4_clip_ffmpeg(out, frames, fps=fps, size=(16, 16))
 
@@ -156,13 +176,62 @@ def test_capture_clock_never_exceeds_receive_time_and_is_monotonic():
     assert all(b > a for a, b in zip(ts, ts[1:]))
 
 
+def test_write_clip_opencv_fallback_writes_every_frame_once(tmp_path, monkeypatch):
+    """ffmpegが使えないときのOpenCV経路も、各フレームを1回ずつ書く（レビュー指摘15）"""
+    import cv2
+    import meteor_detector_realtime as rt
+
+    monkeypatch.setattr(rt, "write_mp4_clip_ffmpeg", lambda *a, **k: False)
+    frames = _frames([i * 0.1 for i in range(20)])
+    out = tmp_path / "clip.mp4"
+    assert rt.write_clip_with_fallback(out, frames, fps=9.987, size=(16, 16))
+
+    cap = cv2.VideoCapture(str(out))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    assert n == 20
+
+
+def test_save_meteor_event_writes_clip_with_planned_fps_and_gap_fill(tmp_path, monkeypatch, capsys):
+    """save_meteor_eventが全フレームを渡し、欠落だけを埋め、平均fpsを使う（レビュー指摘13）"""
+    import meteor_detector_realtime as rt
+
+    ring = rt.RingBuffer(max_seconds=30, fps=20)
+    times = [i * 0.1 for i in range(15)] + [5.0 + i * 0.1 for i in range(15)]  # 3.6秒の欠落
+    for t, frame in _frames(times, size=32):
+        ring.add(t, frame)
+    event = rt.MeteorEvent(
+        timestamp=datetime(2026, 10, 11, 3, 16, 4),
+        start_time=1.0, end_time=5.5,
+        start_point=(1, 1), end_point=(20, 20),
+        peak_brightness=200.0, confidence=0.9, frames=[],
+    )
+    captured = {}
+
+    def fake_write(path, frames, *, fps, size):
+        captured["n"] = len(frames)
+        captured["fps"] = fps
+        return True
+
+    monkeypatch.setattr(rt, "write_clip_with_fallback", fake_write)
+    out_dir = tmp_path / "camera3"
+    out_dir.mkdir()
+    rt.save_meteor_event(event, ring, out_dir, fps=20.0, clip_margin_before=1.0, clip_margin_after=1.0)
+
+    assert captured["fps"] == pytest.approx(10.0)          # ネゴシエーション値20ではない
+    assert captured["n"] == 30 + 35                        # 全30枚＋欠落3.6秒分の静止35枚
+    assert "欠落1か所を静止で補完(+35枚)" in capsys.readouterr().out
+
+
 def test_capture_clock_bunched_arrivals_give_true_clip_fps():
     """束で届いても、撮影時刻から求めたクリップfpsは撮影fps（10fps）どおり"""
     clock = CaptureClock()
     ts = [clock.map(recv, pts)[0] for recv, pts in _bunched_arrivals(40)]
 
     frames = _frames(ts[3:])  # 起点が決まる最初の束を除く
-    assert clip_fps_from_frames(frames, default=20.0) == pytest.approx(10.0)
+    fps, repeats = plan_clip_frames(frames, default=20.0)
+    assert fps == pytest.approx(10.0)
+    assert repeats == [1] * len(frames)
 
 
 def test_capture_clock_reconnect_restarts_pts_and_stays_monotonic():
