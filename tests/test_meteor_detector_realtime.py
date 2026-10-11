@@ -211,6 +211,7 @@ def test_save_meteor_event_writes_clip_with_planned_fps_and_gap_fill(tmp_path, m
     def fake_write(path, frames, *, fps, size):
         captured["n"] = len(frames)
         captured["fps"] = fps
+        captured["ids"] = [int(f[0, 0, 0]) for _, f in frames]
         return True
 
     monkeypatch.setattr(rt, "write_clip_with_fallback", fake_write)
@@ -220,6 +221,14 @@ def test_save_meteor_event_writes_clip_with_planned_fps_and_gap_fill(tmp_path, m
 
     assert captured["fps"] == pytest.approx(10.0)          # ネゴシエーション値20ではない
     assert captured["n"] == 30 + 35                        # 全30枚＋欠落3.6秒分の静止35枚
+    # 静止させるのは欠落直前のフレーム（index 14）。直後のフレームを繰り返すと、
+    # 後の画像が実時刻より早く現れ流星の位置と時刻の対応が崩れる（第5回レビュー指摘16）
+    before, after = (14 * 7) % 256, (15 * 7) % 256
+    ids = captured["ids"]
+    assert ids[:14] == [(i * 7) % 256 for i in range(14)]
+    assert ids[14:50] == [before] * 36
+    assert ids[50] == after
+    assert ids[50:] == [(i * 7) % 256 for i in range(15, 30)]
     assert "欠落1か所を静止で補完(+35枚)" in capsys.readouterr().out
 
 
