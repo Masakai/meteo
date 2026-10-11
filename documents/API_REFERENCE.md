@@ -1608,7 +1608,7 @@ ffmpeg -i http://localhost:8081/stream -t 60 output.mp4
 | `settings.nuisance_mask_image` | string | ノイズ帯マスク画像 |
 | `settings.nuisance_from_night` | string | 夜間画像からのノイズ帯生成元 |
 | `settings.nuisance_dilate` | integer | ノイズ帯マスク拡張ピクセル数 |
-| `runtime_fps` | float | 直近フレームから算出した実効FPS |
+| `runtime_fps` | float | 直近30フレームのフレーム時刻から算出した実効FPS。v3.17.6以降はカメラの撮影時刻（PTS）ベース、それ以前は受信時刻ベース |
 | `stream_alive` | boolean | ストリーム生存確認 |
 | `time_since_last_frame` | float | 最終フレームからの経過時間（秒） |
 | `is_detecting` | boolean | 現在検出処理中か |

@@ -433,22 +433,29 @@ class CaptureClock:
 
     Tapo C120のPTSは、数フレームに1回、直前と同じ値が付き次のフレームで2格子
     分進む（153000, 153000, 162000 のように。2026-10-11にNVRのgo2rtc経由で確認）。
-    同じPTSが続いたフレームは、直近の1フレームあたりの間隔だけ進めた時刻と
-    推定する。推定値は合わせ込みには使わない。
+    同じPTSが続いたフレームと、PTSが無効（非有限・負・接続2枚目以降の0）な
+    フレームは、直近20フレームの1フレームあたり間隔（中央値）だけ進めた時刻と
+    推定する。推定値は合わせ込みには使わない。推定がMAX_ESTIMATE_RUNを超えて
+    続く場合（PTSが止まった等）と、間隔がまだ分からない接続直後は、時間軸が
+    縮み続けないよう受信時刻で代用する（"stalled"）。
 
-    PTSが無効（非有限・負・接続2枚目以降の0）なフレームは受信時刻で代用する。
     PTSが逆行した場合はカメラ側の時刻がリセットされたとみなし、合わせ込みを
     やり直す。
     """
 
     MIN_STEP = 1e-3  # 単調増加を保つための最小間隔（秒）
+    # PTSなしで推定を続ける最大フレーム数。Tapo C120の同一PTSは1回ずつしか
+    # 続かない（2026-10-11、昼間各15秒）ため、余裕を見て3とする
+    MAX_ESTIMATE_RUN = 3
 
     def __init__(self, window_seconds: float = 30.0):
         self.window_seconds = window_seconds
         self.last_ts: Optional[float] = None
-        self.n_fallback = 0
+        self.n_fallback = 0  # PTS無効のため推定したフレーム数
+        self.n_duplicate = 0  # 同一PTSのため推定したフレーム数
+        self.n_stalled = 0  # 推定できず受信時刻で代用したフレーム数
         self.n_reanchor = 0
-        self.n_duplicate = 0
+        self.max_estimate_run = 0  # 推定が連続した最大フレーム数（外部からリセット可）
         self.new_session()
 
     def new_session(self):
@@ -459,6 +466,7 @@ class CaptureClock:
         self._frames_since_pts = 0  # 直近の実測PTSから何フレーム進んだか
         self._steps: deque = deque(maxlen=20)  # 1フレームあたりのPTS間隔（秒）
         self._session_frames = 0
+        self.estimate_run = 0  # 現在の推定の連続フレーム数
 
     def _anchor(self) -> float:
         return min(offset for _, offset in self._offsets)
@@ -467,8 +475,8 @@ class CaptureClock:
         """受信時刻とPTS（ミリ秒）から、フレームの時刻と判定結果を返す
 
         判定結果は "pts"（PTSを使用）、"duplicate"（直前と同じPTSのため推定）、
-        "fallback"（受信時刻で代用）、"reanchor"（PTSの逆行で合わせ込みを
-        やり直した）のいずれか。
+        "fallback"（PTS無効のため推定）、"stalled"（推定できず受信時刻で代用）、
+        "reanchor"（PTSの逆行で合わせ込みをやり直した）のいずれか。
         """
         first_in_session = self._session_frames == 0
         self._session_frames += 1
@@ -479,18 +487,15 @@ class CaptureClock:
 
         if not valid:
             self.n_fallback += 1
-            return self._commit(recv), "fallback"
+            return self._estimate(recv, "fallback")
 
         pts = pts_ms / 1000.0
 
         if self._last_pts is not None and pts == self._last_pts:
             self.n_duplicate += 1
-            self._frames_since_pts += 1
-            if self._steps and self._offsets:
-                self._est_pts += float(np.median(self._steps))
-                return self._commit(min(self._est_pts + self._anchor(), recv)), "duplicate"
-            return self._commit(self.last_ts if self.last_ts is not None else recv), "duplicate"
+            return self._estimate(recv, "duplicate")
 
+        self.estimate_run = 0
         status = "pts"
         if self._last_pts is not None and pts < self._last_pts:
             self._offsets.clear()
@@ -508,6 +513,17 @@ class CaptureClock:
             self._offsets.popleft()
 
         return self._commit(min(pts + self._anchor(), recv)), status
+
+    def _estimate(self, recv: float, status: str) -> Tuple[float, str]:
+        """PTSが使えないフレームの時刻を、直近の1フレームあたり間隔から推定する"""
+        self._frames_since_pts += 1
+        self.estimate_run += 1
+        self.max_estimate_run = max(self.max_estimate_run, self.estimate_run)
+        if self._steps and self._offsets and self.estimate_run <= self.MAX_ESTIMATE_RUN:
+            self._est_pts += float(np.median(self._steps))
+            return self._commit(min(self._est_pts + self._anchor(), recv)), status
+        self.n_stalled += 1
+        return self._commit(recv), "stalled"
 
     def _commit(self, ts: float) -> float:
         if self.last_ts is not None and ts < self.last_ts + self.MIN_STEP:
@@ -533,6 +549,8 @@ class RTSPReader:
         self.start_time = None
         self.lock = Lock()
         self.clock = CaptureClock()
+
+    CLOCK_REPORT_INTERVAL = 3600.0  # フレーム時刻の算出状況を出力する間隔（秒）
 
     def start(self):
         self.thread = Thread(target=self._read_loop, daemon=True)
@@ -563,15 +581,16 @@ class RTSPReader:
                 self.height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                 self.fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS), default=30.0)
                 if self.start_time is None:
-                    self.start_time = time.time()
+                    # フレーム時刻は壁時計と比較しないため、時刻合わせの影響を受けない単調時計を使う
+                    self.start_time = time.monotonic()
 
             print(f"接続成功: {self.width}x{self.height} @ {self.fps:.1f}fps", flush=True)
             attempt = 0
             self.connected.set()
             self.clock.new_session()
-            session_fallback = 0
 
             consecutive_failures = 0
+            last_clock_report = time.monotonic() - self.start_time
             while not self.stopped.is_set():
                 ret, frame = cap.read()
 
@@ -585,14 +604,15 @@ class RTSPReader:
                     continue
 
                 consecutive_failures = 0
-                recv = time.time() - self.start_time
+                recv = time.monotonic() - self.start_time
                 timestamp, clock_status = self.clock.map(recv, cap.get(cv2.CAP_PROP_POS_MSEC))
                 if clock_status == "reanchor":
                     print(f"[WARN] PTSが逆行したため撮影時刻の合わせ込みをやり直しました (累計{self.clock.n_reanchor}回)", flush=True)
-                elif clock_status == "fallback":
-                    session_fallback += 1
-                    if session_fallback == 1:
-                        print("[WARN] PTSが取得できないフレームがあり、受信時刻で代用しました", flush=True)
+                elif clock_status == "stalled" and self.clock.estimate_run in (1, self.clock.MAX_ESTIMATE_RUN + 1):
+                    print(f"[WARN] PTSが{self.clock.estimate_run}フレーム続けて使えないため受信時刻で代用しています", flush=True)
+                if recv - last_clock_report >= self.CLOCK_REPORT_INTERVAL:
+                    self._report_clock()
+                    last_clock_report = recv
 
                 if self.queue.full():
                     try:
@@ -604,13 +624,23 @@ class RTSPReader:
 
             cap.release()
             self.connected.clear()
-            if session_fallback:
-                print(f"[WARN] この接続で受信時刻を代用したフレーム: {session_fallback}枚", flush=True)
+            self._report_clock()
 
             if not self.stopped.is_set():
                 if self.log_detail:
                     print(f"{self.reconnect_delay}秒後に再接続...", flush=True)
                 time.sleep(self.reconnect_delay)
+
+    def _report_clock(self):
+        """フレーム時刻の算出状況を出力する（累計値。最大連続は前回出力以降）"""
+        c = self.clock
+        print(
+            f"[INFO] フレーム時刻: 同一PTS補間{c.n_duplicate} PTS無効補間{c.n_fallback} "
+            f"受信時刻代用{c.n_stalled} 合わせ込みやり直し{c.n_reanchor} "
+            f"推定の最大連続{c.max_estimate_run}",
+            flush=True,
+        )
+        c.max_estimate_run = 0
 
     def read(self) -> Tuple[bool, float, Optional[np.ndarray]]:
         if self.stopped.is_set():

@@ -292,7 +292,8 @@ def test_capture_clock_pts_going_backwards_reanchors():
     assert t_next == pytest.approx(1.1)
 
 
-def test_capture_clock_invalid_pts_falls_back_to_receive_time():
+def test_capture_clock_invalid_pts_without_known_step_uses_receive_time():
+    """間隔がまだ分からない接続直後にPTSが無効なら、受信時刻で代用する"""
     clock = CaptureClock()
     t0, s0 = clock.map(0.0, 0.0)  # 接続1枚目の0は有効
     assert s0 == "pts"
@@ -302,9 +303,28 @@ def test_capture_clock_invalid_pts_falls_back_to_receive_time():
     t3, s3 = clock.map(0.3, None)
     t4, s4 = clock.map(0.4, -5.0)
 
-    assert [s1, s2, s3, s4] == ["fallback"] * 4
+    assert [s1, s2, s3, s4] == ["stalled"] * 4
     assert [t1, t2, t3, t4] == pytest.approx([0.1, 0.2, 0.3, 0.4])
     assert clock.n_fallback == 4
+    assert clock.n_stalled == 4
+
+
+def test_capture_clock_invalid_pts_in_bunch_is_interpolated():
+    """束到着の途中でPTSが取れないフレームが混ざっても、撮影間隔どおりに並ぶ
+
+    レビュー指摘: 受信時刻で代用すると後続が1ms間隔に詰まり脱落が増えていた。
+    """
+    clock = CaptureClock()
+    pairs = _bunched_arrivals(60)
+    ts = []
+    for i, (recv, pts) in enumerate(pairs):
+        if i >= 12 and i % 5 == 0:
+            pts = 0.0  # PTS未取得
+        ts.append(clock.map(recv, pts)[0])
+
+    assert np.allclose(np.diff(ts)[6:], 0.1, atol=1e-6)
+    assert clock.n_fallback == 9  # i=15,20,...,55
+    assert clock.n_stalled == 0
 
 
 def test_capture_clock_forward_pts_jump_does_not_exceed_receive_time():
@@ -354,14 +374,140 @@ def test_capture_clock_duplicate_pts_is_interpolated():
     assert clock.n_reanchor == 0
 
 
-def test_capture_clock_duplicate_pts_does_not_exceed_receive_time():
-    """同じPTSが長く続いても、推定した時刻は受信時刻を超えない"""
+def test_capture_clock_stalled_pts_falls_back_to_receive_time():
+    """PTSが止まったままなら、推定はMAX_ESTIMATE_RUNまでで受信時刻に切り替える
+
+    レビュー指摘: 上限がないと推定値が受信時刻から際限なく遅れ、時間軸が縮んでいた。
+    """
     clock = CaptureClock()
     for i in range(10):
         clock.map(i * 0.1, i * 100.0)
-    ts = [clock.map(1.0 + i * 0.001, 900.0)[0] for i in range(50)]  # PTSが止まったまま束で届く
+    recvs = [1.0 + i * 0.1 for i in range(50)]
+    results = [clock.map(r, 900.0) for r in recvs]  # PTSが900msで止まる
+    ts = [t for t, _ in results]
 
-    recvs = [1.0 + i * 0.001 for i in range(50)]
-    assert all(t <= r + clock.MIN_STEP * 50 for t, r in zip(ts, recvs))
+    n_est = clock.MAX_ESTIMATE_RUN
+    assert [s for _, s in results[:n_est]] == ["duplicate"] * n_est
+    assert all(s == "stalled" for _, s in results[n_est:])
+    assert ts[n_est:] == pytest.approx(recvs[n_est:])
     assert all(b > a for a, b in zip(ts, ts[1:]))
+    assert clock.n_stalled == 50 - n_est
+    assert clock.max_estimate_run == 50
     assert clock.n_reanchor == 0
+
+    t, s = clock.map(6.0, 5100.0)  # PTSが再び進み始めたら戻る
+    assert s == "pts"
+    assert clock.estimate_run == 0
+
+
+def test_capture_clock_duplicate_uses_median_per_frame_step():
+    """推定に使う間隔は「1フレームあたり」の「中央値」である
+
+    直前に実際のフレーム欠落（PTSが100ms進む）があっても、同一PTSの推定は
+    通常の50msで進める。最新値や、フレーム数で割らない値を使うと崩れる。
+    """
+    clock = CaptureClock()
+    pts_seq = [i * 50.0 for i in range(20)]           # 0..950ms、50ms間隔
+    pts_seq += [1000.0, 1000.0, 1100.0]               # 同一PTS → 次で100ms（2フレーム分）
+    pts_seq += [1150.0, 1250.0, 1250.0, 1350.0]       # 1200msのフレームが欠落 → 直後に同一PTS
+    recv_seq = [0.3 + p / 1000.0 for p in pts_seq]
+    recv_seq[21] = 0.3 + 1.100 - 0.001                # 同一PTSのフレームは次のフレームと束で届く
+    recv_seq[25] = 0.3 + 1.350 - 0.001                # （受信時刻の上限で誤った推定が救われないように）
+    ts = [clock.map(r, p)[0] for r, p in zip(recv_seq, pts_seq)]
+
+    assert ts[21] - ts[20] == pytest.approx(0.05)
+    assert ts[25] - ts[24] == pytest.approx(0.05)
+    assert ts[26] - ts[25] == pytest.approx(0.05)
+    assert clock.n_duplicate == 2
+
+
+class _FakeCapture:
+    """RTSPReader._read_loop を通すための偽のVideoCapture"""
+
+    def __init__(self, script, now, on_end=None):
+        self.script = list(script)  # (受信時刻, PTSミリ秒)
+        self.now = now
+        self.on_end = on_end
+        self.pos = 0.0
+
+    def isOpened(self):
+        return True
+
+    def read(self):
+        if self.script:
+            recv, pts = self.script.pop(0)
+            self.now["t"] = recv
+            self.pos = pts
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+        if self.on_end:
+            self.on_end()
+        return False, None
+
+    def get(self, prop):
+        import cv2
+        if prop == cv2.CAP_PROP_POS_MSEC:
+            return self.pos
+        if prop == cv2.CAP_PROP_FPS:
+            return 20.0
+        return 4
+
+    def release(self):
+        pass
+
+
+def test_rtsp_reader_read_loop_uses_capture_clock_across_reconnect(monkeypatch):
+    """_read_loopが撮影時刻を使い、再接続でPTSが0に戻っても時刻が単調に続く"""
+    import meteor_detector_realtime as rt
+
+    now = {"t": 100.0}
+    reader = rt.RTSPReader("rtsp://fake", reconnect_delay=0.0)
+
+    # 1回目の接続: 0.1秒ごとの撮影が3枚ずつ束で届く。最初の束は同時刻に届く
+    first = [(100.0 + ((i // 3) * 3 + 2) * 0.1, i * 100.0) for i in range(12)]
+    # 2回目の接続: PTSが0から始まり直す
+    second = [(110.0 + i * 0.1, i * 100.0) for i in range(6)]
+    caps = [
+        _FakeCapture(first, now),
+        _FakeCapture(second, now, on_end=reader.stopped.set),
+    ]
+    monkeypatch.setattr(rt.cv2, "VideoCapture", lambda url: caps.pop(0))
+    monkeypatch.setattr(rt.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(rt.time, "sleep", lambda s: None)
+
+    reader._read_loop()
+
+    ts = []
+    while not reader.queue.empty():
+        ts.append(reader.queue.get_nowait()[0])
+
+    assert len(ts) == 18
+    assert all(b > a for a, b in zip(ts, ts[1:]))       # 接続直後の同時到着もMIN_STEPで単調
+    assert np.allclose(np.diff(ts[3:12]), 0.1)          # 束で届いても撮影間隔どおり
+    assert ts[12] > ts[11]
+    assert np.allclose(np.diff(ts[12:]), 0.1)           # 再接続後も撮影間隔どおり
+    assert reader.clock.n_reanchor == 0                 # new_session()で起点を捨てている
+    assert reader.clock.n_stalled == 0
+
+
+def test_capture_clock_frequent_duplicates_use_per_frame_step():
+    """1フレームおきに同一PTSが付く場合も、1フレームあたり50msで補間する
+
+    WestカメラはPTSの同一値が約3割ある。実測PTSの間隔（100ms）をそのまま
+    間隔とみなすと、推定が受信時刻の上限に張り付いて束が崩れない。
+    束の1枚目は2枚目を待って遅れるため、合わせ込みの量は単独ですぐ届いた
+    フレームから決まる（4組に1組は1枚ずつ届く設定にする）。
+    """
+    clock = CaptureClock()
+    ts = []
+    for i in range(40):
+        capture = i * 0.05
+        pts = (i // 2) * 100.0                              # 0,0,100,100,200,200,...
+        if (i // 2) % 4 == 0:
+            recv = capture + 0.02                           # 1枚ずつすぐ届く
+        else:
+            recv = (i | 1) * 0.05 + 0.02 + (i % 2) * 0.001  # 2枚目の撮影後に束で届く
+        ts.append(clock.map(recv, pts)[0])
+
+    assert np.allclose(np.diff(ts)[2:], 0.05, atol=1e-6)
+    assert clock.n_duplicate == 19  # 2枚目のPTS=0は接続2枚目以降の0なのでPTS無効扱い
+    assert clock.n_fallback == 1

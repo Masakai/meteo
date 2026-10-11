@@ -15,14 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   **原因**: `RTSPReader` はフレーム時刻に `cap.read()` が返った時刻（受信時刻）を使っていた。夜間のTapo C120ではフレームが数ms以内に2〜3枚まとめて届くため、受信時刻で並べると同じスロットを奪い合い、1枚以外が捨てられる。入力枚数はOSDの経過秒あたり約10枚あり、フレーム自体は届いていた。v3.17.5の設計書7.2は「PTS方式へは進まない」と判断していたが、根拠の計測（30フレーム平均の `runtime_fps` と一様±30%の人工ジッタ）は束到着を捉えられなかった。
 
-  **対策**: `CaptureClock` を新設し、フレーム時刻をストリームのPTS（`CAP_PROP_POS_MSEC`、カメラが撮影時に付けた時刻）に変えた。PTSは接続ごとに起点が変わるため、`受信時刻 - PTS` の直近30秒の最小値で受信時刻の軸へ合わせ込む。遅れて届いたフレームはこの最小値を動かさないため、束で届いても撮影間隔が保たれる。時刻は再接続をまたいで単調増加する。Tapo C120のPTSは数フレームに1回直前と同じ値が付き次で2格子進むため、同じPTSのフレームは直近の1フレームあたり間隔だけ進めた時刻と推定する。PTSが取得できないフレームは受信時刻で代用し、PTSの逆行では合わせ込みをやり直す（いずれも警告ログを出力）。時刻を使う側（`RingBuffer`・`track_objects`・`EventMerger`・`resample_frames_to_cfr`）は変更していない。
+  **対策**: `CaptureClock` を新設し、フレーム時刻をストリームのPTS（`CAP_PROP_POS_MSEC`、カメラが撮影時に付けた時刻）に変えた。PTSは接続ごとに起点が変わるため、`受信時刻 - PTS` の直近30秒の最小値で受信時刻の軸へ合わせ込む。遅れて届いたフレームはこの最小値を動かさないため、束で届いても撮影間隔が保たれる。時刻は再接続をまたいで単調増加する。Tapo C120のPTSは数フレームに1回直前と同じ値が付き次で2格子進むため、同じPTSのフレームとPTSが取得できないフレームは、直近の1フレームあたり間隔だけ進めた時刻と推定する。推定が3フレームを超えて続く場合は受信時刻で代用し、PTSの逆行では合わせ込みをやり直す（いずれも警告ログを出力）。算出状況は1時間ごとに `[INFO] フレーム時刻:` として出力する。受信時刻は `time.time()` から `time.monotonic()` に変えた（壁時計の時刻合わせでフレーム時刻が詰まらないように）。時刻を使う側（`RingBuffer`・`track_objects`・`EventMerger`・`resample_frames_to_cfr`）は変更していない。
 
 ### Changed
 - 検出の `duration` と速度が撮影時刻ベースになるため、`min_duration`・`TWILIGHT_MAX_SPEED`・`twilight_min_speed` など受信時刻ベースで調整した閾値の効き方が変わる。検出件数が変わりうる。閾値の再調整は本リリースに含めない。
-- `/stats` の `runtime_fps` が撮影時刻ベースの値になる。
+- `/stats` の `runtime_fps` が撮影時刻ベースの値になる（`documents/API_REFERENCE.md` に追記）。
 
 ### Added
-- `tests/test_meteor_detector_realtime.py` — `CaptureClock` のテストを10件追加。
+- `tests/test_meteor_detector_realtime.py` — `CaptureClock` と `RTSPReader._read_loop`（偽のVideoCapture）のテストを14件追加。
 
 ### Known Issues
 - 接続直後に届く束（デコーダが溜めていたフレーム）は古さを判定できず、受信時刻とほぼ同じ時刻になる。再接続直後のクリップでは従来どおり再配置で脱落が出る。
