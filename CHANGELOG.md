@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/stats` の `runtime_fps` が撮影時刻ベースの値になる（`documents/API_REFERENCE.md` に追記）。
 
 ### Added
-- `tests/test_meteor_detector_realtime.py` — `CaptureClock` と `RTSPReader._read_loop`（偽のVideoCapture）のテストを16件追加。
+- `tests/test_meteor_detector_realtime.py` — `CaptureClock` と `RTSPReader._read_loop`（偽のVideoCapture）のテストを18件追加。
 
 ### Known Issues
 - 接続直後に届く束（デコーダが溜めていたフレーム）は古さを判定できず、受信時刻とほぼ同じ時刻になる。再接続直後のクリップでは従来どおり再配置で脱落が出る。

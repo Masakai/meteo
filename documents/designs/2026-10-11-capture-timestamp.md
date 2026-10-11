@@ -99,7 +99,7 @@ ts = max(ts, 直前のts + 1ms)
 | ファイル | 変更 |
 |---|---|
 | `meteor_detector_realtime.py` | `CaptureClock` を新設。`RTSPReader._read_loop` で時刻を `clock.map(受信時刻, POS_MSEC)` に変更し、受信時刻を `time.monotonic()` に変更。算出状況を1時間ごとに出力。docstring・警告文の「受信時刻」を「フレーム時刻」に修正 |
-| `tests/test_meteor_detector_realtime.py` | `CaptureClock` と `RTSPReader._read_loop` のテスト16件 |
+| `tests/test_meteor_detector_realtime.py` | `CaptureClock` と `RTSPReader._read_loop` のテスト18件 |
 | `documents/DETECTOR_COMPONENTS.md` | `RTSPReader` のフレーム時刻の節を追加 |
 | `documents/API_REFERENCE.md` | `/stats` の `runtime_fps` の算出基準を追記 |
 | `documents/designs/2026-09-17-clip-timestamp-faithful-export.md` | 7.2の判断が覆ったことを追記 |
@@ -132,7 +132,7 @@ ts = max(ts, 直前のts + 1ms)
 ### 6.2 ローカル検証（実施済み）
 
 - 単体テスト: 束到着で撮影間隔が保たれる、時刻が受信時刻以下かつ単調、束到着でも再配置の脱落0・`max_run` 2、再接続での単調性、逆行での合わせ込みやり直し、前方ジャンプ、カメラ時計のずれへの追従、同じPTSの補間、PTS無効の補間（束の途中）、間隔不明時の受信時刻代用、PTSが止まったときの上限、1フレームあたり間隔・中央値の使用、偽のVideoCaptureで `_read_loop` を通した再接続
-- 変異テスト: `MIN_STEP` 補正の削除、`_read_loop` を受信時刻に戻す、再接続時の `new_session()` 削除、間隔をフレーム数で割らない、中央値の代わりに最新値、推定の上限の削除、時計停止後の取り直しの削除、WARNの常時出力、INFO出力後のリセット削除、受信時刻を壁時計に戻す、の10種類をすべて検出することを確認した（レビュー指摘を受けてテストを補強）
+- 変異テスト: `MIN_STEP` 補正の削除、`_read_loop` を受信時刻に戻す、再接続時の `new_session()` 削除、間隔をフレーム数で割らない、中央値の代わりに最新値、推定の上限の削除、時計停止後の取り直しの削除、WARNの常時出力、INFO出力後のリセット削除、受信時刻を壁時計に戻す、取り直し後もフラグを残す、`new_session()` で推定の連続数を戻さない、の12種類をすべて検出することを確認した（レビュー指摘を受けてテストを補強）
 - 結合: mediamtx（ローカルRTSPサーバー）に10fpsを配信し、実際の `RTSPReader` で40秒受信した。配信側を1.5秒・2.5秒止めて束到着を起こし、途中で配信を再起動して再接続させた。受信時刻のままでは脱落63枚、撮影時刻では21枚で、残りはすべて接続直後の束（3.3の限界）。止めた後の束は撮影間隔どおりに並び直った。時刻は全区間で単調増加し、PTSの代用・合わせ込みやり直しは0回
 
 - 昼間の本番カメラ（NVRのgo2rtc経由、各15秒、`check_night_pts.sh` の試運転）: 再配置の脱落率は受信時刻で17〜33%、撮影時刻で1.0〜4.2%。最大連続は2以下。同じPTSへの対処を入れる前は、Westで合わせ込みのやり直しが93回起き、脱落率は24%だった

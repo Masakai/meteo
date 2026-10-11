@@ -547,3 +547,29 @@ def test_rtsp_reader_logs_stall_once_and_reports_clock(monkeypatch, capsys):
     assert out.count("[INFO] フレーム時刻:") == 1
     assert "推定の最大連続8" in out
     assert reader.clock.max_estimate_run == 0  # 出力時にリセットされる
+
+
+def test_capture_clock_keeps_bunch_correction_after_freeze_recovery():
+    """時計停止からの取り直しは1回だけで、その後の束到着は撮影間隔どおりに並ぶ"""
+    clock = CaptureClock()
+    for i in range(20):
+        clock.map(i * 0.1, i * 100.0)
+    for i in range(10):  # 1秒間PTSが1900msで止まる
+        clock.map(2.0 + i * 0.1, 1900.0)
+    pairs = [(recv + 3.0, pts + 2000.0) for recv, pts in _bunched_arrivals(60)]  # 再開後は束で届く
+    ts = [clock.map(recv, pts)[0] for recv, pts in pairs]
+
+    assert np.allclose(np.diff(ts)[6:], 0.1, atol=1e-6)
+
+
+def test_capture_clock_new_session_resets_estimate_run():
+    """切断をまたいで推定の連続数を持ち越さない"""
+    clock = CaptureClock()
+    for i in range(10):
+        clock.map(i * 0.1, i * 100.0)
+    for i in range(6):
+        clock.map(1.0 + i * 0.1, 900.0)  # PTSが止まったまま切断
+    assert clock.estimate_run == 6
+
+    clock.new_session()
+    assert clock.estimate_run == 0
