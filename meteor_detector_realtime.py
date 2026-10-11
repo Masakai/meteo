@@ -467,6 +467,7 @@ class CaptureClock:
         self._steps: deque = deque(maxlen=20)  # 1フレームあたりのPTS間隔（秒）
         self._session_frames = 0
         self.estimate_run = 0  # 現在の推定の連続フレーム数
+        self._stalled = False  # 前回の実測PTS以降、推定の上限を超えて受信時刻で代用したか
 
     def _anchor(self) -> float:
         return min(offset for _, offset in self._offsets)
@@ -496,6 +497,11 @@ class CaptureClock:
             return self._estimate(recv, "duplicate")
 
         self.estimate_run = 0
+        if self._stalled:
+            # 代用中に受信時刻だけが進んだため、カメラ時計が止まった値から再開すると
+            # 以前の合わせ込みでは受信時刻より遅れて詰まる。合わせ込みを取り直す
+            self._offsets.clear()
+            self._stalled = False
         status = "pts"
         if self._last_pts is not None and pts < self._last_pts:
             self._offsets.clear()
@@ -523,6 +529,9 @@ class CaptureClock:
             self._est_pts += float(np.median(self._steps))
             return self._commit(min(self._est_pts + self._anchor(), recv)), status
         self.n_stalled += 1
+        if self.estimate_run > self.MAX_ESTIMATE_RUN:
+            # 接続直後の間隔未知による1枚だけの代用では合わせ込みを捨てない
+            self._stalled = True
         return self._commit(recv), "stalled"
 
     def _commit(self, ts: float) -> float:
@@ -608,7 +617,7 @@ class RTSPReader:
                 timestamp, clock_status = self.clock.map(recv, cap.get(cv2.CAP_PROP_POS_MSEC))
                 if clock_status == "reanchor":
                     print(f"[WARN] PTSが逆行したため撮影時刻の合わせ込みをやり直しました (累計{self.clock.n_reanchor}回)", flush=True)
-                elif clock_status == "stalled" and self.clock.estimate_run in (1, self.clock.MAX_ESTIMATE_RUN + 1):
+                elif clock_status == "stalled" and self.clock.estimate_run == self.clock.MAX_ESTIMATE_RUN + 1:
                     print(f"[WARN] PTSが{self.clock.estimate_run}フレーム続けて使えないため受信時刻で代用しています", flush=True)
                 if recv - last_clock_report >= self.CLOCK_REPORT_INTERVAL:
                     self._report_clock()

@@ -511,3 +511,39 @@ def test_capture_clock_frequent_duplicates_use_per_frame_step():
     assert np.allclose(np.diff(ts)[2:], 0.05, atol=1e-6)
     assert clock.n_duplicate == 19  # 2枚目のPTS=0は接続2枚目以降の0なのでPTS無効扱い
     assert clock.n_fallback == 1
+
+
+def test_capture_clock_resumes_after_camera_clock_freeze():
+    """カメラ時計が止まり、止まった値から再開しても詰まらない（再レビュー指摘7）"""
+    clock = CaptureClock()
+    for i in range(20):
+        clock.map(i * 0.1, i * 100.0)
+    for i in range(50):  # 5秒間PTSが1900msで止まる
+        clock.map(2.0 + i * 0.1, 1900.0)
+    ts = [clock.map(7.0 + i * 0.1, 2000.0 + i * 100.0)[0] for i in range(30)]  # 止まった値から再開
+
+    assert np.allclose(np.diff(ts), 0.1, atol=1e-6)
+    assert ts[0] == pytest.approx(7.0)
+
+
+def test_rtsp_reader_logs_stall_once_and_reports_clock(monkeypatch, capsys):
+    """PTSが止まったらWARNは1回、切断時にINFOで算出状況を出す。接続直後の1回は警告しない"""
+    import meteor_detector_realtime as rt
+
+    now = {"t": 100.0}
+    reader = rt.RTSPReader("rtsp://fake", reconnect_delay=0.0)
+    script = [(100.0, 0.0), (100.1, 0.0)]                        # 接続2枚目が同一PTS（想定内）
+    script += [(100.2 + i * 0.1, 200.0 + i * 100.0) for i in range(10)]
+    script += [(101.2 + i * 0.1, 1100.0) for i in range(8)]      # PTSが止まる
+    caps = [_FakeCapture(script, now, on_end=reader.stopped.set)]
+    monkeypatch.setattr(rt.cv2, "VideoCapture", lambda url: caps.pop(0))
+    monkeypatch.setattr(rt.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(rt.time, "sleep", lambda s: None)
+
+    reader._read_loop()
+    out = capsys.readouterr().out
+
+    assert out.count("続けて使えないため受信時刻で代用") == 1
+    assert out.count("[INFO] フレーム時刻:") == 1
+    assert "推定の最大連続8" in out
+    assert reader.clock.max_estimate_run == 0  # 出力時にリセットされる
