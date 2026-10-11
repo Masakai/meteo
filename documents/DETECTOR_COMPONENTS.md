@@ -114,6 +114,26 @@ stateDiagram-v2
 | `connected` | `Event` | 接続状態フラグ |
 | `fps` | `float` | ストリームのFPS |
 | `width`, `height` | `int` | フレーム解像度 |
+| `clock` | `CaptureClock` | フレーム時刻の算出器（v3.17.6） |
+
+#### フレーム時刻（v3.17.6）
+
+キューに入れる `timestamp` は、カメラが撮影時に付けたPTS（`cap.get(cv2.CAP_PROP_POS_MSEC)`）を受信時刻の時間軸へ合わせ込んだ値である。v3.17.5までは `cap.read()` が返った時刻（受信時刻）を使っていた。
+
+受信時刻は撮影時刻に比例しない。夜間のTapo C120では数ms以内に2〜3枚まとめて届くことがあり、受信時刻で並べると検出クリップの再配置で入力の33〜70%が捨てられ、最長1.9秒静止した（2026-10-11実測）。同じ受信時刻から計算される `duration` と速度（px/s）も歪む。
+
+`CaptureClock` の動作は次のとおり（設計書 `documents/designs/2026-10-11-capture-timestamp.md`）。
+
+| 項目 | 動作 |
+|---|---|
+| 合わせ込み | `受信時刻 - PTS` の直近30秒の最小値を足す。遅れて届いたフレームは差が大きくなるだけなので、束で届いても撮影間隔が保たれる |
+| 再接続 | PTSの起点が変わるため合わせ込みを捨てる。時刻は再接続をまたいで単調増加する |
+| 直前と同じPTS | Tapo C120は数フレームに1回同じPTSを付け、次で2格子進む。直近の1フレームあたり間隔だけ進めた時刻と推定する |
+| PTSの逆行 | 合わせ込みをやり直し、`[WARN] PTSが逆行したため…` を出力 |
+| PTS取得不可 | 非有限・負・接続2枚目以降の0は受信時刻で代用し、`[WARN] PTSが取得できないフレーム…` を出力 |
+| 限界 | 接続直後の束は古さを判定できず、受信時刻とほぼ同じ時刻になる |
+
+時刻は検出コア内（`RingBuffer`・`track_objects`・`EventMerger`・クリップ書き出し）でのみ比較され、`time.time()` とは比較しない。
 
 #### シーケンス図
 
@@ -136,6 +156,8 @@ sequenceDiagram
             Thread->>OpenCV: cap.read()
             OpenCV-->>Thread: (ret, frame)
             alt フレーム取得成功
+                Thread->>OpenCV: cap.get(CAP_PROP_POS_MSEC)
+                Thread->>Thread: timestamp = clock.map(受信時刻, PTS)
                 Thread->>Queue: put((timestamp, frame))
             else 失敗が30回連続
                 Thread->>OpenCV: cap.release()

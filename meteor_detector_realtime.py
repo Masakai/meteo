@@ -37,7 +37,7 @@ def write_mp4_clip_ffmpeg(
     """ffmpegで目的メタデータに近いMP4を直接出力する。
 
     fpsは出力CFRの格子間隔（RTSPネゴシエーション値）であり、入力フレームは
-    resample_frames_to_cfr()で自身の受信時刻の位置へ再配置される。
+    resample_frames_to_cfr()で自身のフレーム時刻の位置へ再配置される。
     """
     width, height = size
     target_fps = sanitize_fps(fps, default=30.0)
@@ -179,7 +179,7 @@ class ResampleStats(NamedTuple):
     """フレーム再配置の統計
 
     n_dropped が 0 より大きい、または max_run が out_fps/実効fps から大きく
-    外れる場合、受信時刻が偏っていることを示す（再生時間は正しいまま
+    外れる場合、フレーム時刻が偏っていることを示す（再生時間は正しいまま
     動きがカクつく）。実機での品質確認はこの2値で行う。
     """
 
@@ -194,7 +194,7 @@ def resample_frames_to_cfr(
     out_fps: float,
     stats: Optional[List[ResampleStats]] = None,
 ) -> Iterator[np.ndarray]:
-    """フレームを受信時刻どおりに一定fpsの格子へ再配置する
+    """フレームを自身の時刻どおりに一定fpsの格子へ再配置する
 
     カメラの実効fpsは一定ではない（Tapo C120は夜間IRモードで20fpsから10fps
     程度へ低下し、フレーム欠落も起きる）。クリップ全体を1個のfps値で表すと
@@ -205,7 +205,9 @@ def resample_frames_to_cfr(
     フレームが2回ずつ入り、欠落区間は直前のフレームで埋まる。これにより
     再生時間は常に実時間と一致する（誤差は1/out_fps秒以内）。
 
-    なお本方式は受信時刻が撮影時刻におおむね比例することを前提とする。
+    なお本方式はフレーム時刻が撮影時刻におおむね比例することを前提とする。
+    RTSPReaderはCaptureClockでカメラのPTSを時刻に使うため、通常はこれを満たす。
+    受信時刻で代用したフレーム（PTS取得不可）が束で届いた場合は満たさない。
     RTSP再接続直後のバースト（バッファ済みフレームが同一時刻で一括到着）は
     1〜2スロットに集約され、大半がn_droppedに計上される。再生時間は保たれるが
     その区間の映像内容は失われる。これは想定内の挙動である。
@@ -409,6 +411,111 @@ class RingBuffer:
             return [(t, f.copy()) for t, f in self.buffer if start_time <= t <= end_time]
 
 
+class CaptureClock:
+    """カメラのPTS（撮影時刻）を受信時刻の時間軸へ写像する
+
+    受信時刻（cap.read()が返った時刻）は撮影時刻に比例しない。2026-10-11の
+    実測では、夜間のcamera3でフレームが数ms以内に2〜3枚まとめて届き、
+    受信時刻で再配置したクリップは入力の33〜70%を捨て、最長1.9秒静止した。
+    一方、ストリームのPTS（OpenCVのCAP_PROP_POS_MSEC）はカメラが撮影時に
+    付けた時刻で、束で届いても50ms格子のまま崩れない。
+
+    PTSは接続ごとに起点が変わるため、受信時刻の軸へ合わせ込んで返す。
+    合わせ込みの量（受信時刻 - PTS）は直近window_seconds秒の最小値を使う。
+    遅れて届いたフレームは差が大きくなるだけで最小値を動かさないため、
+    束で届いても撮影時刻どおりの間隔が保たれる。返す時刻は受信時刻以下
+    （単調性を保つための1ms刻みの補正を除く）で、リーダーの生存期間を通して
+    狭義単調増加する（再接続をまたいでも）。
+
+    接続直後に届く束（デコーダが溜めていたフレーム）は、それより速く届く
+    フレームがまだないため古さを判定できず、受信時刻とほぼ同じ時刻になる。
+    これは方式上の限界で、再配置ではn_droppedに計上される。
+
+    Tapo C120のPTSは、数フレームに1回、直前と同じ値が付き次のフレームで2格子
+    分進む（153000, 153000, 162000 のように。2026-10-11にNVRのgo2rtc経由で確認）。
+    同じPTSが続いたフレームは、直近の1フレームあたりの間隔だけ進めた時刻と
+    推定する。推定値は合わせ込みには使わない。
+
+    PTSが無効（非有限・負・接続2枚目以降の0）なフレームは受信時刻で代用する。
+    PTSが逆行した場合はカメラ側の時刻がリセットされたとみなし、合わせ込みを
+    やり直す。
+    """
+
+    MIN_STEP = 1e-3  # 単調増加を保つための最小間隔（秒）
+
+    def __init__(self, window_seconds: float = 30.0):
+        self.window_seconds = window_seconds
+        self.last_ts: Optional[float] = None
+        self.n_fallback = 0
+        self.n_reanchor = 0
+        self.n_duplicate = 0
+        self.new_session()
+
+    def new_session(self):
+        """接続し直したときに呼ぶ（PTSの起点が変わるため合わせ込みを捨てる）"""
+        self._offsets: deque = deque()  # (受信時刻, 受信時刻 - PTS秒)
+        self._last_pts: Optional[float] = None  # 直近の実測PTS（秒）
+        self._est_pts: Optional[float] = None  # 直近に使ったPTS（推定を含む）
+        self._frames_since_pts = 0  # 直近の実測PTSから何フレーム進んだか
+        self._steps: deque = deque(maxlen=20)  # 1フレームあたりのPTS間隔（秒）
+        self._session_frames = 0
+
+    def _anchor(self) -> float:
+        return min(offset for _, offset in self._offsets)
+
+    def map(self, recv: float, pts_ms: Optional[float]) -> Tuple[float, str]:
+        """受信時刻とPTS（ミリ秒）から、フレームの時刻と判定結果を返す
+
+        判定結果は "pts"（PTSを使用）、"duplicate"（直前と同じPTSのため推定）、
+        "fallback"（受信時刻で代用）、"reanchor"（PTSの逆行で合わせ込みを
+        やり直した）のいずれか。
+        """
+        first_in_session = self._session_frames == 0
+        self._session_frames += 1
+
+        valid = pts_ms is not None and np.isfinite(pts_ms) and pts_ms >= 0
+        if valid and pts_ms == 0 and not first_in_session:
+            valid = False
+
+        if not valid:
+            self.n_fallback += 1
+            return self._commit(recv), "fallback"
+
+        pts = pts_ms / 1000.0
+
+        if self._last_pts is not None and pts == self._last_pts:
+            self.n_duplicate += 1
+            self._frames_since_pts += 1
+            if self._steps and self._offsets:
+                self._est_pts += float(np.median(self._steps))
+                return self._commit(min(self._est_pts + self._anchor(), recv)), "duplicate"
+            return self._commit(self.last_ts if self.last_ts is not None else recv), "duplicate"
+
+        status = "pts"
+        if self._last_pts is not None and pts < self._last_pts:
+            self._offsets.clear()
+            self._steps.clear()
+            self.n_reanchor += 1
+            status = "reanchor"
+        elif self._last_pts is not None:
+            self._steps.append((pts - self._last_pts) / (self._frames_since_pts + 1))
+        self._last_pts = pts
+        self._est_pts = pts
+        self._frames_since_pts = 0
+
+        self._offsets.append((recv, recv - pts))
+        while self._offsets and self._offsets[0][0] < recv - self.window_seconds:
+            self._offsets.popleft()
+
+        return self._commit(min(pts + self._anchor(), recv)), status
+
+    def _commit(self, ts: float) -> float:
+        if self.last_ts is not None and ts < self.last_ts + self.MIN_STEP:
+            ts = self.last_ts + self.MIN_STEP
+        self.last_ts = ts
+        return ts
+
+
 class RTSPReader:
     """RTSPストリーム読み込み"""
 
@@ -425,6 +532,7 @@ class RTSPReader:
         self.height = 0
         self.start_time = None
         self.lock = Lock()
+        self.clock = CaptureClock()
 
     def start(self):
         self.thread = Thread(target=self._read_loop, daemon=True)
@@ -460,6 +568,8 @@ class RTSPReader:
             print(f"接続成功: {self.width}x{self.height} @ {self.fps:.1f}fps", flush=True)
             attempt = 0
             self.connected.set()
+            self.clock.new_session()
+            session_fallback = 0
 
             consecutive_failures = 0
             while not self.stopped.is_set():
@@ -475,7 +585,14 @@ class RTSPReader:
                     continue
 
                 consecutive_failures = 0
-                timestamp = time.time() - self.start_time
+                recv = time.time() - self.start_time
+                timestamp, clock_status = self.clock.map(recv, cap.get(cv2.CAP_PROP_POS_MSEC))
+                if clock_status == "reanchor":
+                    print(f"[WARN] PTSが逆行したため撮影時刻の合わせ込みをやり直しました (累計{self.clock.n_reanchor}回)", flush=True)
+                elif clock_status == "fallback":
+                    session_fallback += 1
+                    if session_fallback == 1:
+                        print("[WARN] PTSが取得できないフレームがあり、受信時刻で代用しました", flush=True)
 
                 if self.queue.full():
                     try:
@@ -487,6 +604,8 @@ class RTSPReader:
 
             cap.release()
             self.connected.clear()
+            if session_fallback:
+                print(f"[WARN] この接続で受信時刻を代用したフレーム: {session_fallback}枚", flush=True)
 
             if not self.stopped.is_set():
                 if self.log_detail:
@@ -926,8 +1045,8 @@ def save_meteor_event(
 
     height, width = frames[0][1].shape[:2]
 
-    # 出力fpsはRTSPネゴシエーション値に固定し、各フレームは自身の受信時刻の
-    # 位置へ再配置する（fps推定は行わない。設計書2026-09-17参照）
+    # 出力fpsはRTSPネゴシエーション値に固定し、各フレームは自身の時刻（撮影時刻）の
+    # 位置へ再配置する（fps推定は行わない。設計書2026-09-17・2026-10-11参照）
     clip_fps = sanitize_fps(fps, default=30.0)
 
     clip_path = None
@@ -949,7 +1068,7 @@ def save_meteor_event(
                     f"[WARN] クリップ再配置: 入力フレームの{drop_ratio * 100:.0f}%"
                     f"({st.n_dropped}/{total_in}枚)が出力に現れませんでした "
                     f"(出力{st.n_out}枚, 最大連続{st.max_run}回) "
-                    f"受信時刻の偏りが疑われます: {base_name}",
+                    f"フレーム時刻の偏りが疑われます: {base_name}",
                     flush=True,
                 )
 
