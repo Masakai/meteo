@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 from pathlib import Path
-from typing import Iterator, List, NamedTuple, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict
 from collections import deque
 from threading import Thread, Lock, Event
 from queue import Queue, Empty
@@ -26,22 +26,27 @@ import numpy as np
 from meteor_detector_common import calculate_linearity, calculate_confidence, open_video_writer
 
 
+CLIP_TIMESCALE = 15360  # 検出クリップのトラック時間単位（Facebook互換の既存出力と同じ）
+
+
 def write_mp4_clip_ffmpeg(
     output_path: Path,
     frames: List[Tuple[float, np.ndarray]],
     *,
     fps: float,
     size: Tuple[int, int],
-    stats: Optional[List["ResampleStats"]] = None,
 ) -> bool:
     """ffmpegで目的メタデータに近いMP4を直接出力する。
 
-    fpsは出力CFRの格子間隔（RTSPネゴシエーション値）であり、入力フレームは
-    resample_frames_to_cfr()で自身のフレーム時刻の位置へ再配置される。
+    入力フレームはすべて1回ずつ、受け取った順にfpsのCFRで書き出す。
+    fpsは非整数でもよい。1フレームの長さがトラックの時間単位（1/15360秒）の
+    整数倍になるよう 15360/d に丸める（誤差は0.03%以下）。整数倍でないと
+    フレームごとの長さが1単位ずつ揺れ、厳密なCFRにならない。
     """
     width, height = size
     target_fps = sanitize_fps(fps, default=30.0)
-    gop = int(target_fps * 2)
+    ticks = max(1, int(round(CLIP_TIMESCALE / target_fps)))
+    gop = max(1, int(round(CLIP_TIMESCALE / ticks * 2)))
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -55,7 +60,7 @@ def write_mp4_clip_ffmpeg(
         "-s",
         f"{width}x{height}",
         "-r",
-        f"{target_fps:.0f}",
+        f"{CLIP_TIMESCALE}/{ticks}",
         "-i",
         "pipe:0",
         "-an",
@@ -88,7 +93,7 @@ def write_mp4_clip_ffmpeg(
         "-sc_threshold",
         "0",
         "-video_track_timescale",
-        "15360",
+        str(CLIP_TIMESCALE),
         "-tag:v",
         "avc1",
         "-brand",
@@ -111,7 +116,7 @@ def write_mp4_clip_ffmpeg(
 
     try:
         assert proc.stdin is not None
-        for frame in resample_frames_to_cfr(frames, target_fps, stats=stats):
+        for _, frame in frames:
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
         stderr = b""
@@ -136,18 +141,17 @@ def write_clip_with_fallback(
     *,
     fps: float,
     size: Tuple[int, int],
-    stats: Optional[List["ResampleStats"]] = None,
 ) -> bool:
     """ffmpeg優先でMP4を書き出し、失敗時のみOpenCVへフォールバックする。"""
     target_fps = sanitize_fps(fps, default=30.0)
 
-    if write_mp4_clip_ffmpeg(output_path, frames, fps=target_fps, size=size, stats=stats):
+    if write_mp4_clip_ffmpeg(output_path, frames, fps=target_fps, size=size):
         return True
 
     writer = open_video_writer(output_path, target_fps, size)
     if writer is None:
         return False
-    for frame in resample_frames_to_cfr(frames, target_fps, stats=stats):
+    for _, frame in frames:
         writer.write(frame)
     writer.release()
     return True
@@ -167,109 +171,22 @@ def sanitize_fps(value: Optional[float], default: float = 30.0) -> float:
 
 
 # 再配置で脱落した入力フレームの割合がこれを超えたら警告する。
-# 受信間隔には常にジッタがあり、格子間隔より短い間隔で届いたフレームは
-# 同じスロットを奪い合って一方が脱落する。2026-09-17にgreeng4のcamera1で
-# 実測した受信間隔（公称0.05秒に対し0.031〜0.066秒）を再配置にかけると、
-# 正常時でも昼7〜11%・夜1.5%が脱落する。一方、同時到着バーストでは33%に
-# 達する。両者を分離する値として0.25を採る。
-RESAMPLE_DROP_WARN_RATIO = 0.25
+def clip_fps_from_frames(frames: List[Tuple[float, np.ndarray]], default: float) -> float:
+    """クリップの再生fpsを「フレーム数 ÷ 先頭から末尾までの経過時間」で決める
 
+    フレームはすべて1回ずつ書き出すため、再生時間が実時間と一致するfpsは
+    この平均値になる。フレーム時刻はCaptureClockによる撮影時刻で、束到着の
+    影響を受けない。2026-09-17以前の失敗はフレーム間隔の中央値を使ったことに
+    よる（間隔が偏ると中央値は平均を表さない）。平均はその影響を受けない。
 
-class ResampleStats(NamedTuple):
-    """フレーム再配置の統計
-
-    n_dropped が 0 より大きい、または max_run が out_fps/実効fps から大きく
-    外れる場合、フレーム時刻が偏っていることを示す（再生時間は正しいまま
-    動きがカクつく）。実機での品質確認はこの2値で行う。
+    時刻が2枚分そろわない・経過時間が0以下・値が実用範囲外のときはdefaultを返す。
     """
-
-    n_out: int       # 出力フレーム数
-    n_used: int      # 出力に現れた入力フレーム数
-    n_dropped: int   # 出力に現れなかった入力フレーム数
-    max_run: int     # 同一フレームの最大連続回数
-
-
-def resample_frames_to_cfr(
-    frames: List[Tuple[float, np.ndarray]],
-    out_fps: float,
-    stats: Optional[List[ResampleStats]] = None,
-) -> Iterator[np.ndarray]:
-    """フレームを自身の時刻どおりに一定fpsの格子へ再配置する
-
-    カメラの実効fpsは一定ではない（Tapo C120は夜間IRモードで20fpsから10fps
-    程度へ低下し、フレーム欠落も起きる）。クリップ全体を1個のfps値で表すと
-    必ずどこかで再生速度がずれるため、fpsの推定そのものを行わない。
-
-    出力はout_fps固定のCFRとし、k番目の出力時刻 t0 + k/out_fps に対して
-    その時刻以前で最新の入力フレームを割り当てる。実効10fpsの区間では同じ
-    フレームが2回ずつ入り、欠落区間は直前のフレームで埋まる。これにより
-    再生時間は常に実時間と一致する（誤差は1/out_fps秒以内）。
-
-    なお本方式はフレーム時刻が撮影時刻におおむね比例することを前提とする。
-    RTSPReaderはCaptureClockでカメラのPTSを時刻に使うため、通常はこれを満たす。
-    受信時刻で代用したフレーム（PTS取得不可）が束で届いた場合は満たさない。
-    RTSP再接続直後のバースト（バッファ済みフレームが同一時刻で一括到着）は
-    1〜2スロットに集約され、大半がn_droppedに計上される。再生時間は保たれるが
-    その区間の映像内容は失われる。これは想定内の挙動である。
-
-    画像はコピーせず参照を返す。統計はstatsリストに1件追加して返す
-    （ジェネレータを最後まで消費した時点で確定する）。
-    """
-    fps = sanitize_fps(out_fps, default=30.0)
-
-    # 時刻が逆行/停滞しているフレームを除外（単調増加列にする）
-    ordered: List[Tuple[float, np.ndarray]] = []
-    n_dropped = 0
-    for timestamp, frame in frames:
-        if ordered and timestamp <= ordered[-1][0]:
-            n_dropped += 1
-            continue
-        ordered.append((timestamp, frame))
-
-    if not ordered:
-        if stats is not None:
-            stats.append(ResampleStats(0, 0, n_dropped, 0))
-        return
-
-    t0 = ordered[0][0]
-    span = ordered[-1][0] - t0
-    n_out = int(span * fps + 1e-6) + 1
-
-    idx = 0
-    n_used = 0
-    max_run = 0
-    current_run = 0
-    last_idx = -1
-
-    # 格子間隔に対する許容誤差。浮動小数点の丸め（0.05*3 が 0.15 をわずかに
-    # 上回る等）で、格子上にあるべきフレームが次スロットへずれ込むのを防ぐ。
-    tolerance = (1.0 / fps) * 1e-6
-
-    for k in range(n_out):
-        target = t0 + k / fps + tolerance
-        # targetを超えない範囲で最も新しい入力フレームまで進める
-        while idx + 1 < len(ordered) and ordered[idx + 1][0] <= target:
-            idx += 1
-
-        if idx == last_idx:
-            current_run += 1
-        else:
-            # 出力に現れないまま飛ばされた入力フレームを数える
-            n_dropped += idx - last_idx - 1
-            n_used += 1
-            current_run = 1
-            last_idx = idx
-
-        if current_run > max_run:
-            max_run = current_run
-
-        yield ordered[idx][1]
-
-    # 末尾に残った未使用フレーム（通常は発生しない）
-    n_dropped += len(ordered) - 1 - last_idx
-
-    if stats is not None:
-        stats.append(ResampleStats(n_out, n_used, n_dropped, max_run))
+    if len(frames) < 2:
+        return sanitize_fps(default, default=30.0)
+    span = frames[-1][0] - frames[0][0]
+    if span <= 0:
+        return sanitize_fps(default, default=30.0)
+    return sanitize_fps((len(frames) - 1) / span, default=sanitize_fps(default, default=30.0))
 
 
 def probe_rtsp_endpoint(url: str, timeout: float = 3.0) -> str:
@@ -1087,32 +1004,18 @@ def save_meteor_event(
 
     height, width = frames[0][1].shape[:2]
 
-    # 出力fpsはRTSPネゴシエーション値に固定し、各フレームは自身の時刻（撮影時刻）の
-    # 位置へ再配置する（fps推定は行わない。設計書2026-09-17・2026-10-11参照）
-    clip_fps = sanitize_fps(fps, default=30.0)
+    # 届いたフレームをすべて1回ずつ書き出し、再生fpsは平均値にする
+    # （設計書2026-10-11参照。fpsはRTSPネゴシエーション値を既定値に使う）
+    clip_fps = clip_fps_from_frames(frames, default=fps)
 
     clip_path = None
     if extract_clips:
         clip_path = output_dir / f"{base_name}.mp4"
-        resample_stats: List[ResampleStats] = []
-        ok = write_clip_with_fallback(
-            clip_path, frames, fps=clip_fps, size=(width, height), stats=resample_stats
-        )
+        ok = write_clip_with_fallback(clip_path, frames, fps=clip_fps, size=(width, height))
         if not ok:
             print("[WARN] 動画エンコーダの初期化に失敗しました")
             return None
-        if resample_stats:
-            st = resample_stats[-1]
-            total_in = st.n_used + st.n_dropped
-            drop_ratio = st.n_dropped / total_in if total_in else 0.0
-            if drop_ratio > RESAMPLE_DROP_WARN_RATIO:
-                print(
-                    f"[WARN] クリップ再配置: 入力フレームの{drop_ratio * 100:.0f}%"
-                    f"({st.n_dropped}/{total_in}枚)が出力に現れませんでした "
-                    f"(出力{st.n_out}枚, 最大連続{st.max_run}回) "
-                    f"フレーム時刻の偏りが疑われます: {base_name}",
-                    flush=True,
-                )
+        print(f"  クリップ: {len(frames)}枚 {clip_fps:.2f}fps ({frames[-1][0] - frames[0][0]:.2f}秒)", flush=True)
 
     composite_end = min(event.end_time + composite_after, end)
     event_frames = ring_buffer.get_range(event.start_time, composite_end)

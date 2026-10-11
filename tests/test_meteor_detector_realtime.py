@@ -6,9 +6,10 @@ from meteor_detector_realtime import (
     CaptureClock,
     make_detection_base_name,
     make_detection_id,
+    clip_fps_from_frames,
     probe_rtsp_endpoint,
-    resample_frames_to_cfr,
     sanitize_fps,
+    write_mp4_clip_ffmpeg,
 )
 
 
@@ -19,150 +20,56 @@ def test_sanitize_fps_returns_default_for_invalid_values():
     assert sanitize_fps(None, default=25.0) == 25.0
 
 
-def _frames(timestamps):
+def _frames(timestamps, size=16):
     """時刻列から (時刻, 識別可能な画像) のリストを作る"""
     return [
-        (t, np.full((2, 2, 3), idx % 256, dtype=np.uint8))
+        (t, np.full((size, size, 3), (idx * 7) % 256, dtype=np.uint8))
         for idx, t in enumerate(timestamps)
     ]
 
 
-def _run(timestamps, out_fps):
-    frames = _frames(timestamps)
-    stats = []
-    out = list(resample_frames_to_cfr(frames, out_fps, stats=stats))
-    return out, stats[-1]
+def test_clip_fps_is_frame_count_over_elapsed_time():
+    """夜間の実効10fps: 11枚・1.0秒なら10fps"""
+    assert clip_fps_from_frames(_frames([i * 0.1 for i in range(11)]), default=20.0) == pytest.approx(10.0)
 
 
-def _ids(frames_out):
-    """出力フレーム列を、元フレームの識別値の列に変換する"""
-    return [int(f[0, 0, 0]) for f in frames_out]
-
-
-def _run_lengths(ids):
-    """同一フレームの連続回数の列を返す"""
-    runs = []
-    for value in ids:
-        if runs and runs[-1][0] == value:
-            runs[-1][1] += 1
-        else:
-            runs.append([value, 1])
-    return [count for _, count in runs]
-
-
-def test_resample_10fps_input_to_20fps_grid_duplicates_each_frame():
-    """夜間の実効10fpsを20fps格子へ: 各フレームが2回ずつ、脱落なし"""
-    timestamps = [i * 0.1 for i in range(11)]  # 10fps・1.0秒
-    out, stats = _run(timestamps, 20.0)
-
-    assert stats.n_out == 21  # 1.0秒 * 20fps + 1
-    assert stats.n_dropped == 0
-    assert stats.n_used == 11
-    assert stats.max_run == 2
-    assert _run_lengths(_ids(out))[:-1] == [2] * 10
-
-
-def test_resample_20fps_input_to_20fps_grid_is_identity():
-    timestamps = [i * 0.05 for i in range(21)]
-    out, stats = _run(timestamps, 20.0)
-
-    assert stats.n_out == 21
-    assert stats.n_dropped == 0
-    assert stats.max_run == 1
-    assert _ids(out) == list(range(21))
-
-
-def test_resample_uneven_arrival_keeps_real_duration():
-    """0.05/0.05/0.2秒の偏り: 中央値推定は20fpsを返すが実効は10fps
-
-    現行の中央値方式が2倍速を生む入力パターン。再配置後の再生時間が
-    入力の実時間と一致し、入力フレームが脱落しないことを確認する。
-    """
+def test_clip_fps_uses_mean_not_median():
+    """間隔が0.05/0.05/0.2秒の繰り返しなら平均は10fps（中央値なら20fpsになり2倍速だった）"""
     timestamps = [0.0]
-    for _ in range(10):
-        timestamps += [timestamps[-1] + 0.05, timestamps[-1] + 0.10, timestamps[-1] + 0.30]
-
-    span = timestamps[-1] - timestamps[0]
-    out, stats = _run(timestamps, 20.0)
-
-    # 再生時間が実時間と一致する（n_outは両端を含むためn_out-1格子分）
-    assert abs((stats.n_out - 1) / 20.0 - span) <= 1.0 / 20.0
-    # 0.05秒間隔のフレームも20fps格子に収まるため脱落しない
-    assert stats.n_dropped == 0
-    assert stats.n_used == len(timestamps)
-    assert len(out) == stats.n_out
+    for i in range(30):
+        timestamps.append(timestamps[-1] + (0.2 if i % 3 == 2 else 0.05))
+    assert clip_fps_from_frames(_frames(timestamps), default=20.0) == pytest.approx(10.0)
 
 
-def test_resample_simultaneous_arrivals_are_dropped_but_duration_holds():
-    """ほぼ同時到着が半数を超える入力（現行推定が200fps前後を返す）
-
-    格子より細かい間隔のフレームは出力に現れないが、再生時間は実時間を保つ。
-    脱落はn_droppedで検知できる。
-    """
-    timestamps = []
-    for i in range(10):
-        base = i * 0.1
-        timestamps += [base, base + 0.001, base + 0.002]
-
-    span = timestamps[-1] - timestamps[0]
-    out, stats = _run(timestamps, 20.0)
-
-    assert abs((stats.n_out - 1) / 20.0 - span) <= 1.0 / 20.0
-    assert stats.n_dropped > 0  # 同時到着分が脱落する
-    assert stats.n_used + stats.n_dropped == len(timestamps)
-    assert len(out) == stats.n_out
+def test_clip_fps_falls_back_to_default_for_degenerate_inputs():
+    assert clip_fps_from_frames([], default=20.0) == 20.0
+    assert clip_fps_from_frames(_frames([1.5]), default=20.0) == 20.0
+    assert clip_fps_from_frames(_frames([1.0, 1.0]), default=20.0) == 20.0          # 経過時間0
+    assert clip_fps_from_frames(_frames([0.0, 0.001, 0.002]), default=20.0) == 20.0  # 1000fps（範囲外）
+    assert clip_fps_from_frames(_frames([0.0, 0.1]), default=0) == pytest.approx(10.0)
+    assert clip_fps_from_frames(_frames([1.0]), default=0) == 30.0                   # 既定値も不正なら30
 
 
-def test_resample_fps_change_midway_is_tracked():
-    """途中で10fpsから20fpsへ変化: 複製連長が2から1へ変わる"""
-    timestamps = [i * 0.1 for i in range(6)]          # 10fps・0.5秒
-    timestamps += [timestamps[-1] + (i + 1) * 0.05 for i in range(10)]  # 20fps・0.5秒
+def test_write_clip_writes_every_frame_once_at_mean_fps(tmp_path):
+    """すべてのフレームを1回ずつ、非整数fpsのまま書き出し、再生時間が実時間と一致する"""
+    import shutil
+    import cv2
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpegがない環境")
 
-    span = timestamps[-1] - timestamps[0]
-    out, stats = _run(timestamps, 20.0)
+    timestamps = [i * 0.1003 for i in range(40)]  # 実効9.97fps
+    frames = _frames(timestamps)
+    fps = clip_fps_from_frames(frames, default=20.0)
+    out = tmp_path / "clip.mp4"
+    assert write_mp4_clip_ffmpeg(out, frames, fps=fps, size=(16, 16))
 
-    assert abs((stats.n_out - 1) / 20.0 - span) <= 1.0 / 20.0
-    assert stats.n_dropped == 0
-
-    runs = _run_lengths(_ids(out))
-    assert runs[0] == 2    # 10fps区間は2回ずつ
-    assert runs[-2] == 1   # 20fps区間は1回ずつ
-
-
-def test_resample_gap_is_filled_with_previous_frame():
-    """2秒の欠落区間は直前フレームの複製で埋まる"""
-    timestamps = [0.0, 0.05, 0.10, 2.10, 2.15]
-    out, stats = _run(timestamps, 20.0)
-
-    assert stats.n_out == int(2.15 * 20) + 1
-    assert stats.n_dropped == 0
-    assert stats.max_run == 40  # 0.10秒のフレームが2.10秒直前まで40スロット継続
-    assert _ids(out)[3] == 2    # 欠落区間は直前フレーム(index 2)で埋まる
-
-
-def test_resample_handles_degenerate_inputs():
-    assert list(resample_frames_to_cfr([], 20.0)) == []
-
-    single, stats = _run([1.5], 20.0)
-    assert len(single) == 1
-    assert stats.n_out == 1
-    assert stats.n_dropped == 0
-
-    # 時刻の逆行・停滞は除外される（例外を出さない）
-    out, stats = _run([0.0, 0.05, 0.04, 0.05, 0.10], 20.0)
-    assert stats.n_dropped == 2
-    assert _ids(out) == [0, 1, 4]
-
-
-def test_resample_uses_sanitized_out_fps():
-    """不正なout_fpsはsanitize_fpsの既定値へ丸められる"""
-    timestamps = [i * (1.0 / 30.0) for i in range(31)]
-    out, stats = _run(timestamps, 0)  # 0 -> 既定30.0
-
-    assert stats.n_out == 31
-    assert len(out) == 31
-
-
+    cap = cv2.VideoCapture(str(out))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    written_fps = cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    assert n == 40
+    assert written_fps == pytest.approx(fps, abs=0.01)
+    assert n / written_fps == pytest.approx(timestamps[-1] + 0.1003, abs=0.02)
 
 
 def test_probe_rtsp_endpoint_reports_tcp_ok(monkeypatch):
@@ -249,18 +156,13 @@ def test_capture_clock_never_exceeds_receive_time_and_is_monotonic():
     assert all(b > a for a, b in zip(ts, ts[1:]))
 
 
-def test_capture_clock_bunched_arrivals_resample_without_drops():
-    """受信時刻なら脱落する束到着でも、撮影時刻で並べれば各フレーム2回ずつになる"""
-    pairs = _bunched_arrivals(40)
-
-    recv_only = _run([recv for recv, _ in pairs], 20.0)[1]
-    assert recv_only.n_dropped > 10  # 受信時刻のままでは大量に脱落する（現象の再現）
-
+def test_capture_clock_bunched_arrivals_give_true_clip_fps():
+    """束で届いても、撮影時刻から求めたクリップfpsは撮影fps（10fps）どおり"""
     clock = CaptureClock()
-    ts = [clock.map(recv, pts)[0] for recv, pts in pairs]
-    out, stats = _run(ts[3:], 20.0)  # 起点が決まる最初の束を除く
-    assert stats.n_dropped == 0
-    assert stats.max_run == 2
+    ts = [clock.map(recv, pts)[0] for recv, pts in _bunched_arrivals(40)]
+
+    frames = _frames(ts[3:])  # 起点が決まる最初の束を除く
+    assert clip_fps_from_frames(frames, default=20.0) == pytest.approx(10.0)
 
 
 def test_capture_clock_reconnect_restarts_pts_and_stays_monotonic():
