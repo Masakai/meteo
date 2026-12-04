@@ -94,6 +94,37 @@ CREATE TABLE IF NOT EXISTS jsonl_sync_state (
 | `offset` | 最後まで読んだバイトオフセット |
 | `mtime` | 最後に参照した JSONL の `mtime`（POSIX 秒） |
 
+### detection_inspections テーブル
+
+ダッシュボードの「検査」ボタン（`POST /inspection/start`）が、検出クリップの自動判定の結果を保存するテーブル。人のラベル（`detections.label`）とは別に持ち、`label` 列には書き込まない。
+
+```sql
+CREATE TABLE IF NOT EXISTS detection_inspections (
+    detection_id  TEXT PRIMARY KEY,
+    status        TEXT NOT NULL,
+    coverage      REAL,
+    suspect       INTEGER NOT NULL DEFAULT 0,
+    detail        TEXT DEFAULT '',
+    algo_version  TEXT NOT NULL,
+    inspected_at  TEXT NOT NULL
+);
+```
+
+| カラム | 説明 |
+|---|---|
+| `detection_id` | `detections.id`。外部キーは付けない（`detections` は論理削除だけで行が消えないため対応は切れない） |
+| `status` | `ok`（判定できた）/ `skipped`（判定不能）/ `error`（例外） |
+| `coverage` | `seg_clean_coverage`（0〜1、小数第3位）。`ok` 以外は NULL |
+| `suspect` | 1 = 自動判定：流星でないかも（`coverage < 0.5`）。`ok` 以外は 0 |
+| `detail` | 判定不能・エラーの理由。`no_points`（始点・終点なし）/ `too_few_frames`（重複を除いたフレームが5枚未満、または fps が 0）/ `short_segment`（線分が半解像度で3px未満）/ `clip_missing`（クリップなし）/ `bad_path`（`DETECTIONS_DIR` の外を指すパス）/ 例外の型とメッセージ（先頭200文字） |
+| `algo_version` | 判定アルゴリズムの版。現在は `seg_clean_v1` |
+| `inspected_at` | 検査日時（ISO 8601、ローカル時刻、秒まで） |
+
+- 既存の DB でも、ダッシュボードの起動時（と各ハンドラ冒頭）の `init_db()` がこのテーブルを作る。マイグレーションスクリプトは不要。
+- 一度保存した結果は上書きしない（`INSERT OR IGNORE`）。判定不能・エラーも保存し、再検査しない。
+- `bulk_delete_non_meteor` が JSONL を書き直して再同期しても、`detections` は `INSERT OR IGNORE` なので行も ID も変わらず、検査結果との対応は保たれる。
+- 旧版に戻してもテーブルが残るだけで、旧版は読まない。
+
 ---
 
 ## JSONL → SQLite 同期アルゴリズム
@@ -193,6 +224,22 @@ ID 1 件取得。`DELETE /detection/{camera}/{id}` から削除対象のパス�
 
 JSONL の sync state を 0 にリセットする。`sync_camera_from_jsonl` が次回呼ばれた際にファイル全体を再読込する。JSONL を外部から書き換えた・削除した場合に使用する。
 
+### list_uninspected(db_path) -> list[dict]
+
+未削除（`deleted = 0`）・未ラベル（`label` が空文字または NULL）で、`detection_inspections` に行が無い検出を新しい順に返す。各要素は `id` / `camera` / `clip_path` / `raw_json`。検査ワーカーが開始時に1回呼ぶ。
+
+### count_uninspected(db_path) -> int
+
+`list_uninspected` と同じ条件の件数。`GET /inspection/status` の `pending` に使う。
+
+### save_inspection(db_path, detection_id, status, coverage, suspect, detail, algo_version)
+
+検査結果を `INSERT OR IGNORE` で保存する。`inspected_at` は関数内で現在時刻を入れる。既存の結果は上書きしない。
+
+### get_inspection_flags(db_path) -> set[str]
+
+`suspect = 1` の `detection_id` の集合を返す。`GET /detections` の `auto_suspect` に使う。
+
 ---
 
 ## マイグレーションスクリプト
@@ -269,12 +316,20 @@ python scripts/dump_detections_db.py --table sync
     `detections.db` を削除すると `jsonl_sync_state` もリセットされるため、JSONL が残っていても再同期中に別の問題が出る可能性があります。削除前には以下を実行してください。
 
     ```bash
-    cp detections/detections.db detections/detections.db.bak_$(date +%s)
+    docker exec meteor-dashboard python3 -c "import sqlite3, time; src = sqlite3.connect('/output/detections.db'); dst = sqlite3.connect(f'/output/detections.db.bak_{int(time.time())}'); src.backup(dst); dst.close(); src.close()"
     ```
+
+    DB は WAL モードなので、稼働中に `cp` で `detections.db` だけを複製すると、`detections.db-wal` にある直近の書き込みが抜けます。SQLite のオンラインバックアップ（`Connection.backup()`）を使うと、稼働中でも `-wal` の内容を含めて1ファイルに複製できます。ダッシュボードを止めていて `docker exec` が使えないときは、`detections.db` と一緒に `detections.db-wal` / `detections.db-shm` があればそれも複製します。
 
 - **検出が UI に出ない**: `dump_detections_db.py` で DB に入っているか確認 → 入っていないなら JSONL の sync が詰まっている可能性。`reset_sync_state` または DB 削除 → `migrate_jsonl_to_sqlite.py` 再実行（削除前に上記バックアップを取る）
 - **誤削除をリカバリしたい**: `detections.db` を事前にバックアップしてから削除し、`scripts/migrate_jsonl_to_sqlite.py` を再実行。ただしラベル情報は `detection_labels.json` が残っていれば復元できる
 - **マイグレーション失敗**: `detections.db.bak_<timestamp>` が自動保存されているので `cp detections.db.bak_<timestamp> detections.db` で戻せる（`migrate_camera_dirs.py` 実行時）
+- **エラー・判定不能の検出を再検査したい**: 検査結果は上書きされないため、該当行を削除してから「検査」を押し直す。事前に上記のバックアップを取る。ダッシュボードコンテナには `sqlite3` コマンドが無いので Python から実行する。
+
+    ```bash
+    docker exec meteor-dashboard python3 -c "import sqlite3, time; src = sqlite3.connect('/output/detections.db'); dst = sqlite3.connect(f'/output/detections.db.bak_{int(time.time())}'); src.backup(dst); dst.close(); src.close()"
+    docker exec meteor-dashboard python3 -c "import sqlite3; c = sqlite3.connect('/output/detections.db'); print(c.execute(\"DELETE FROM detection_inspections WHERE status = 'error'\").rowcount); c.commit()"
+    ```
 
 ---
 

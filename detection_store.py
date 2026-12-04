@@ -10,6 +10,7 @@ import json
 import logging
 import sqlite3
 import threading
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,15 @@ CREATE TABLE IF NOT EXISTS jsonl_sync_state (
     camera  TEXT PRIMARY KEY,
     offset  INTEGER NOT NULL DEFAULT 0,
     mtime   REAL    NOT NULL DEFAULT 0.0
+);
+CREATE TABLE IF NOT EXISTS detection_inspections (
+    detection_id  TEXT PRIMARY KEY,
+    status        TEXT NOT NULL,
+    coverage      REAL,
+    suspect       INTEGER NOT NULL DEFAULT 0,
+    detail        TEXT DEFAULT '',
+    algo_version  TEXT NOT NULL,
+    inspected_at  TEXT NOT NULL
 );
 """
 
@@ -310,3 +320,62 @@ def get_detection_by_id(db_path: str, detection_id: str) -> dict | None:
     except Exception:
         d["alternate_clip_paths"] = []
     return d
+
+
+_UNINSPECTED_WHERE = """
+    FROM detections d
+    LEFT JOIN detection_inspections i ON i.detection_id = d.id
+    WHERE d.deleted = 0 AND COALESCE(d.label, '') = '' AND i.detection_id IS NULL
+"""
+
+
+def list_uninspected(db_path: str) -> list:
+    """未ラベル・未削除で検査結果の無い検出を新しい順に返す。"""
+    conn = _get_conn(db_path)
+    rows = conn.execute(
+        "SELECT d.id, d.camera, d.clip_path, d.raw_json" + _UNINSPECTED_WHERE + "ORDER BY d.timestamp DESC"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def count_uninspected(db_path: str) -> int:
+    """list_uninspected と同じ条件の件数を返す。"""
+    conn = _get_conn(db_path)
+    return conn.execute("SELECT COUNT(*)" + _UNINSPECTED_WHERE).fetchone()[0]
+
+
+def save_inspection(
+    db_path: str,
+    detection_id: str,
+    status: str,
+    coverage,
+    suspect: int,
+    detail: str,
+    algo_version: str,
+) -> None:
+    """検査結果を保存する。既存の結果は上書きしない。label 列には触れない。"""
+    conn = _get_conn(db_path)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO detection_inspections
+            (detection_id, status, coverage, suspect, detail, algo_version, inspected_at)
+        VALUES (?,?,?,?,?,?,?)
+        """,
+        (
+            detection_id,
+            status,
+            coverage,
+            int(suspect),
+            detail,
+            algo_version,
+            datetime.now().isoformat(timespec="seconds"),
+        ),
+    )
+    conn.commit()
+
+
+def get_inspection_flags(db_path: str) -> set:
+    """自動判定で「流星でないかも」の印が付いた検出 ID の集合を返す。"""
+    conn = _get_conn(db_path)
+    rows = conn.execute("SELECT detection_id FROM detection_inspections WHERE suspect = 1").fetchall()
+    return {row[0] for row in rows}

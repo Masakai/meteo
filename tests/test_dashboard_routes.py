@@ -693,3 +693,103 @@ def test_handle_bulk_delete_non_meteor_path_parse(monkeypatch, tmp_path):
     handler = _DummyHandler(f"/bulk_delete_non_meteor/{cam_name}")
     assert dr.handle_bulk_delete_non_meteor(handler) is True
     assert handler.status == 200
+
+
+def test_handle_detections_includes_inspection_flags(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    raws = [
+        {"timestamp": "2026-02-07T22:00:00", "confidence": 0.9},
+        {"timestamp": "2026-02-07T23:00:00", "confidence": 0.8},
+    ]
+    (cam_dir / "detections.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in raws), encoding="utf-8"
+    )
+    detection_store.sync_camera_from_jsonl("camera1", cam_dir, sqlite_db, dr._normalize_detection_record)
+    ids = [dr._normalize_detection_record("camera1", cam_dir, r)["id"] for r in raws]
+    detection_store.save_inspection(sqlite_db, ids[0], "ok", 0.1, 1, "", "seg_clean_v1")
+    detection_store.set_label(sqlite_db, ids[1], "detected")
+
+    handler = _DummyHandler("/detections")
+    dr.handle_detections(handler)
+    recent = {d["id"]: d for d in json.loads(handler.wfile.getvalue().decode("utf-8"))["recent"]}
+    assert recent[ids[0]]["auto_suspect"] is True
+    assert recent[ids[0]]["labeled"] is False
+    assert recent[ids[0]]["label"] == "detected"
+    assert recent[ids[1]]["auto_suspect"] is False
+    assert recent[ids[1]]["labeled"] is True
+
+
+def test_handle_detections_manual_recording_has_no_inspection_flags(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    manual_dir = tmp_path / "camera1" / "manual_recordings" / "camera1"
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    (manual_dir / "manual_camera1_20260319_213000_90s.mp4").write_bytes(b"mp4")
+
+    handler = _DummyHandler("/detections")
+    dr.handle_detections(handler)
+    item = json.loads(handler.wfile.getvalue().decode("utf-8"))["recent"][0]
+    assert item["auto_suspect"] is False
+    assert item["labeled"] is False
+
+
+def test_handle_inspection_start_started(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(dr.dashboard_inspection, "in_detection_window", lambda: False)
+    monkeypatch.setattr(dr.dashboard_inspection, "start", lambda db, d: calls.append((db, d)) or (True, 5))
+    handler = _DummyHandler("/inspection/start", body=b'{"path": "../../etc"}')
+    assert dr.handle_inspection_start(handler) is True
+    assert handler.status == 200
+    assert json.loads(handler.wfile.getvalue()) == {"success": True, "started": True, "total": 5}
+    assert calls == [(sqlite_db, str(tmp_path))]
+
+
+def test_handle_inspection_start_already_running(monkeypatch, sqlite_db):
+    monkeypatch.setattr(dr.dashboard_inspection, "in_detection_window", lambda: False)
+    monkeypatch.setattr(dr.dashboard_inspection, "start", lambda db, d: (False, 7))
+    handler = _DummyHandler("/inspection/start")
+    dr.handle_inspection_start(handler)
+    assert handler.status == 409
+    body = json.loads(handler.wfile.getvalue())
+    assert body["started"] is False
+    assert body["error"] == "inspection already running"
+    assert body["total"] == 7
+
+
+def test_handle_inspection_start_refused_in_detection_window(monkeypatch, sqlite_db):
+    monkeypatch.setattr(dr.dashboard_inspection, "in_detection_window", lambda: True)
+    monkeypatch.setattr(dr.dashboard_inspection, "start", lambda db, d: pytest.fail("should not start"))
+    handler = _DummyHandler("/inspection/start")
+    dr.handle_inspection_start(handler)
+    assert handler.status == 409
+    body = json.loads(handler.wfile.getvalue())
+    assert body["started"] is False
+    assert body["error"] == "detection time window"
+
+
+def test_handle_inspection_start_error(monkeypatch, sqlite_db):
+    monkeypatch.setattr(dr.dashboard_inspection, "in_detection_window", lambda: False)
+
+    def boom(db, d):
+        raise RuntimeError("db broken")
+    monkeypatch.setattr(dr.dashboard_inspection, "start", boom)
+    handler = _DummyHandler("/inspection/start")
+    dr.handle_inspection_start(handler)
+    assert handler.status == 500
+    assert json.loads(handler.wfile.getvalue()) == {"success": False, "error": "db broken"}
+
+
+def test_handle_inspection_status(monkeypatch, sqlite_db):
+    monkeypatch.setattr(dr.dashboard_inspection, "in_detection_window", lambda: True)
+    handler = _DummyHandler("/inspection/status")
+    assert dr.handle_inspection_status(handler) is True
+    assert handler.status == 200
+    assert "no-store" in handler.sent_headers["Cache-Control"]
+    body = json.loads(handler.wfile.getvalue())
+    for key in ("running", "total", "done", "suspect", "skipped", "error", "pending",
+                "started_at", "finished_at", "stopped_by_window", "failed", "in_detection_window"):
+        assert key in body
+    assert body["pending"] == 0
+    assert body["in_detection_window"] is True

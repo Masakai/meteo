@@ -448,3 +448,93 @@ class TestQueryDetectionsLimit:
 
         rows = detection_store.query_detections(db, limit=None)
         assert len(rows) == 5
+
+
+def _sync_records(db, tmp_path, records):
+    cam_dir = tmp_path / "cam1"
+    cam_dir.mkdir(exist_ok=True)
+    with open(cam_dir / "detections.jsonl", "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
+    detection_store.sync_camera_from_jsonl("cam1", cam_dir, db, _make_normalize_fn())
+    return cam_dir
+
+
+class TestInspections:
+    def test_init_db_adds_table_to_old_schema(self, tmp_path):
+        db_path = str(tmp_path / "old.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE detections (id TEXT PRIMARY KEY, camera TEXT NOT NULL, timestamp TEXT NOT NULL,"
+                     " confidence REAL, base_name TEXT, clip_path TEXT DEFAULT '', image_path TEXT DEFAULT '',"
+                     " composite_original_path TEXT DEFAULT '', alternate_clip_paths TEXT DEFAULT '',"
+                     " label TEXT DEFAULT '', deleted INTEGER DEFAULT 0, raw_json TEXT NOT NULL)")
+        conn.execute("INSERT INTO detections (id, camera, timestamp, raw_json) VALUES ('x', 'cam1', 't', '{}')")
+        conn.commit()
+        conn.close()
+
+        detection_store.init_db(db_path)
+        detection_store.init_db(db_path)
+
+        conn = sqlite3.connect(db_path)
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        count = conn.execute("SELECT COUNT(*) FROM detections").fetchone()[0]
+        conn.close()
+        assert "detection_inspections" in tables
+        assert count == 1
+
+    def test_list_uninspected_filters_and_orders(self, db, tmp_path):
+        _sync_records(db, tmp_path, [
+            {"id": "old", "timestamp": "2024-01-01T00:00:00", "clip_path": "cam1/old.mp4"},
+            {"id": "new", "timestamp": "2024-01-03T00:00:00"},
+            {"id": "meteor", "timestamp": "2024-01-02T00:00:00", "label": "detected"},
+            {"id": "other", "timestamp": "2024-01-02T00:00:00", "label": "post_detected"},
+            {"id": "deleted", "timestamp": "2024-01-02T00:00:00"},
+            {"id": "done", "timestamp": "2024-01-02T00:00:00"},
+            {"id": "nulllabel", "timestamp": "2024-01-02T00:00:00"},
+        ])
+        detection_store.soft_delete(db, "deleted")
+        detection_store.save_inspection(db, "done", "ok", 0.9, 0, "", "v")
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE detections SET label = NULL WHERE id = 'nulllabel'")
+        conn.commit()
+        conn.close()
+
+        rows = detection_store.list_uninspected(db)
+        assert [r["id"] for r in rows] == ["new", "nulllabel", "old"]
+        assert rows[2]["clip_path"] == "cam1/old.mp4"
+        assert json.loads(rows[2]["raw_json"])["id"] == "old"
+        assert detection_store.count_uninspected(db) == 3
+
+    def test_save_inspection_does_not_overwrite(self, db):
+        detection_store.save_inspection(db, "a1", "ok", 0.2, 1, "", "seg_clean_v1")
+        detection_store.save_inspection(db, "a1", "error", None, 0, "boom", "seg_clean_v1")
+        conn = sqlite3.connect(db)
+        row = conn.execute("SELECT status, coverage, suspect, algo_version, inspected_at"
+                           " FROM detection_inspections WHERE detection_id='a1'").fetchone()
+        conn.close()
+        assert row[:4] == ("ok", 0.2, 1, "seg_clean_v1")
+        assert row[4]
+
+    def test_save_inspection_does_not_touch_label(self, db, tmp_path):
+        _sync_records(db, tmp_path, [{"id": "a1", "timestamp": "2024-01-01T00:00:00"}])
+        detection_store.save_inspection(db, "a1", "ok", 0.1, 1, "", "v")
+        assert detection_store.get_detection_by_id(db, "a1")["label"] == ""
+
+    def test_get_inspection_flags_returns_suspect_only(self, db):
+        detection_store.save_inspection(db, "s", "ok", 0.1, 1, "", "v")
+        detection_store.save_inspection(db, "n", "ok", 0.9, 0, "", "v")
+        detection_store.save_inspection(db, "e", "error", None, 0, "x", "v")
+        assert detection_store.get_inspection_flags(db) == {"s"}
+
+    def test_results_survive_jsonl_resync(self, db, tmp_path):
+        cam_dir = _sync_records(db, tmp_path, [
+            {"id": "a1", "timestamp": "2024-01-01T00:00:00"},
+            {"id": "a2", "timestamp": "2024-01-02T00:00:00"},
+        ])
+        detection_store.save_inspection(db, "a1", "ok", 0.1, 1, "", "v")
+        with open(cam_dir / "detections.jsonl", "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "a1", "timestamp": "2024-01-01T00:00:00"}) + "\n")
+        detection_store.reset_sync_state(db, "cam1")
+        detection_store.sync_camera_from_jsonl("cam1", cam_dir, db, _make_normalize_fn())
+        assert detection_store.get_inspection_flags(db) == {"a1"}
+        assert detection_store.get_detection_by_id(db, "a1") is not None

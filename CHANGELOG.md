@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.20.0] - 2026-12-04
+### Added
+- 検出一覧に「検査」ボタンを追加した。未ラベル・未削除・未検査の検出クリップを、ダッシュボード内のバックグラウンドスレッドで1件ずつオフライン検査し、流星らしくないものに「自動判定：流星でないかも」の印を付ける。印を付けるだけで、削除は人が確認して行う。検出の時間帯は開始しない（409）。設計書は `documents/designs/2026-12-04-detection-inspection-button.md`、レビューは `documents/reviews/2026-12-04-detection-inspection-button.md`。
+- `dashboard_inspection.py` — 検査の判定ロジックとバックグラウンド実行。
+- `POST /inspection/start`、`GET /inspection/status` を追加。
+- `GET /detections` の `recent[]` に `auto_suspect` と `labeled` を追加（既存の項目は変更なし）。
+- 「最近の検出」に進捗表示、「自動判定：流星でないかも」のバッジ、印付き未ラベル検出の一覧モードを追加。
+- `scripts/analyze_track_features.py` — 軌跡の特徴量分析スクリプト（判定の出どころ）。
+
+### Changed
+- `detection_store.py` — 自動判定の印を保持する項目を追加。
+- 設定変更は不要。検出コア（`meteor_detector_*.py`、`astro_utils.py`）は変更していない。
+
 ## [3.17.6] - 2026-10-11
 ### Fixed
 - `meteor_detector_realtime.py` — 検出クリップが止まっては飛ぶように再生される（カクつく）事象を修正した。クリップは届いたフレームをすべて1回ずつ書き出す方式に変えた。あわせて検出の `duration` と速度（px/s）も撮影時刻ベースになる。設計書は `documents/designs/2026-10-11-capture-timestamp.md`。

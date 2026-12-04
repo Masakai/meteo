@@ -274,3 +274,29 @@ def test_create_app_go2rtc_asset_proxy_uses_container_host_inside_docker(monkeyp
     response = client.get("/go2rtc_asset/video-stream.js")
 
     assert response.status_code == 200
+
+
+def test_inspection_routes_are_registered(monkeypatch):
+    monkeypatch.setattr(dashboard, "_started", True)
+    calls = []
+
+    def _start(handler):
+        calls.append(("start", handler.path))
+        handler.send_response(200)
+        handler.wfile.write(b'{"success": true}')
+        return True
+
+    def _status(handler):
+        calls.append(("status", handler.path))
+        handler.send_response(200)
+        handler.wfile.write(b'{"running": false}')
+        return True
+
+    monkeypatch.setattr(dashboard.routes, "handle_inspection_start", _start)
+    monkeypatch.setattr(dashboard.routes, "handle_inspection_status", _status)
+    client = dashboard.create_app().test_client()
+
+    assert client.post("/inspection/start").status_code == 200
+    assert client.get("/inspection/status").status_code == 200
+    assert client.get("/inspection/start").status_code == 405
+    assert calls == [("start", "/inspection/start"), ("status", "/inspection/status")]

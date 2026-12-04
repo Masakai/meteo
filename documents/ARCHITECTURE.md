@@ -38,6 +38,7 @@ graph TB
         Routes["dashboard_routes.py<br/>検出一覧・削除・統計・設定"]
         CamHandlers["dashboard_camera_handlers.py<br/>スナップショット・マスク・録画・YouTube"]
         Store["detection_store.py<br/>SQLite CRUD + JSONL同期"]
+        Inspect["dashboard_inspection.py<br/>検出クリップの検査スレッド"]
     end
 
     Go2RTC["go2rtc<br/>:1984 / :8555"]
@@ -62,6 +63,9 @@ graph TB
     FlaskApp --> Routes
     FlaskApp --> CamHandlers
     Routes --> Store
+    Routes --> Inspect
+    Inspect -->|"結果を保存"| Store
+    Inspect -->|"クリップを読む"| Media
     Store -->|"read / UPDATE deleted=1"| SQLiteDB
     Routes -->|"sync_camera_from_jsonl"| JSONL
     CamHandlers -->|"HTTP"| HTTP
@@ -384,7 +388,7 @@ JSONL はあくまで検出エンジン側の追記専用ログであり、`clip
 HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md) を参照してください。ここではアーキテクチャ上のポイントのみ記載します。
 
 - **カメラコンテナ側**: `/stream` (MJPEG)、`/stats`、`/recording/*`、`/update_mask` / `/confirm_mask_update` / `/discard_mask_update`、`/apply_settings`。実装は `http_handlers.py` の `MJPEGHandler` クラス。
-- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
+- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}`、`/inspection/start`、`/inspection/status` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
 
 なお、ダッシュボードの検出 API（`/detections` / `/detection/{camera}/{id}` / `/detection_label`）は SQLite (`detection_store.py`) を介して動作し、論理削除と参照カウントベースのファイル削除を行います（「検出結果削除シーケンス」節参照）。
 
@@ -436,6 +440,38 @@ HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md
 - Docker 内でループバックアドレスが指定された場合、ダッシュボードは `go2rtc` コンテナ名で名前解決してアセット取得
 - `go2rtc.yaml` の `webrtc.candidates` にブラウザから到達可能なホスト側 IP を設定する必要がある（`generate_compose.py --streaming-mode webrtc` で自動設定）
 
+### 9. 検出クリップの検査（自動判定：流星でないかも）
+- 「最近の検出」の「検査」ボタンが `POST /inspection/start` を呼ぶ。ダッシュボードのプロセス内に検査スレッド（`detection-inspection`、daemon）を1本起動する。ダッシュボードの他のスレッドは、Flask のリクエスト処理、検出一覧の監視（`start_detection_monitor`）、カメラ監視（`start_camera_monitor`）
+- 二重起動はモジュール変数と `Lock` で防ぐ（実行中は 409）
+- 検査スレッドは `os.nice(19)` を呼び、デコードを1スレッド（`CAP_PROP_N_THREADS=1`）に絞り、1件ごとに処理にかかった時間と同じだけ休む。nice はコンテナ（cgroup）をまたいでは効かないため、CPU の抑制は後の2つで行う
+- 検出の時間帯（`ENABLE_TIME_WINDOW=true` のとき `astro_utils.is_detection_active()`）は開始しない。実行中に時間帯に入ったら、処理中のクリップを終えたところで止まる
+- 判定は `scripts/analyze_track_features.py` の `seg_clean_coverage` の移植。線分上の点が光ったフレームで、線分を左右にずらした対照線4本の同じ位置がすべて暗かった点の割合を求め、0.5 未満なら印を付ける
+- 結果は `detection_inspections` テーブルに保存し、`detections.label` には書かない。`GET /detections` は `auto_suspect` / `labeled` を返す
+- 印付きの検出の削除は、新しい API を作らず、印付き一覧モードから既存の選択削除（`DELETE /detection/{camera}/{id}`）で行う
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Routes as dashboard_routes.py
+    participant Insp as dashboard_inspection.py<br/>(検査スレッド)
+    participant Store as detection_store.py
+    participant FS as /output/camera{i}/
+
+    Browser->>Routes: POST /inspection/start
+    Routes->>Insp: in_detection_window() / start()
+    Insp->>Store: list_uninspected()
+    Routes-->>Browser: {started: true, total}
+    loop 対象1件ずつ（新しい順）
+        Insp->>Insp: 検出の時間帯なら停止
+        Insp->>FS: clip_path を resolve() して DETECTIONS_DIR 配下か確認 → 読み込み
+        Insp->>Store: save_inspection()（INSERT OR IGNORE）
+    end
+    Browser->>Routes: GET /inspection/status（3秒ごと）
+    Routes-->>Browser: {running, done, suspect, pending, in_detection_window, ...}
+    Browser->>Routes: GET /detections（完了時）
+    Routes-->>Browser: recent[].auto_suspect / labeled
+```
+
 ## マスクライフサイクル
 
 マスク画像は「ビルド時マスク」と「ランタイムマスク」の2段階で管理されます。
@@ -471,6 +507,7 @@ HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md
 - `dashboard_routes.py`: ルートハンドラ（検出監視・カメラ監視を含む）
 - `dashboard_camera_handlers.py`: カメラ操作系ハンドラ（スナップショット・マスク・再起動・YouTube配信）
 - `dashboard_templates.py`: HTMLテンプレート生成
+- `dashboard_inspection.py`: 検出クリップの検査（判定関数と検査スレッド）
 - `detection_store.py`: SQLite操作・JSONL増分同期
 - `CHANGELOG.md`: バージョン履歴
 - `API_REFERENCE.md`: API 仕様の詳細ドキュメント

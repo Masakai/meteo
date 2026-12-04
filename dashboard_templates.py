@@ -673,6 +673,13 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         '''
     <div class="recent-detections">
         <h3>最近の検出</h3>
+        <div class="inspection-toolbar">
+            <div class="inspection-main">
+                <button type="button" class="inspection-btn" id="inspection-start-btn" onclick="startInspection()">検査</button>
+                <span class="inspection-status" id="inspection-status"></span>
+            </div>
+            <button type="button" class="inspection-suspect-btn" id="inspection-suspect-btn" style="display:none" onclick="enterSuspectMode()"></button>
+        </div>
         <div class="detection-calendar-toolbar">
             <div class="detection-range-switch" id="detection-range-switch">
                 <button type="button" class="range-btn active" data-range="current">今月</button>
@@ -1542,6 +1549,54 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         .select-delete-btn:disabled {{
             opacity: 0.6;
             cursor: wait;
+        }}
+        .inspection-toolbar {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+        }}
+        .inspection-main {{
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }}
+        .inspection-btn, .inspection-suspect-btn, .suspect-exit-btn {{
+            background: #f0f7fc;
+            border: 1px solid #1a8fc4;
+            color: #1a6090;
+            padding: 8px 14px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 0.85em;
+            min-height: 44px;
+            white-space: nowrap;
+        }}
+        .inspection-btn:disabled {{
+            opacity: 0.6;
+            cursor: default;
+        }}
+        .inspection-suspect-btn {{
+            background: #fff4e5;
+            border-color: #e08a00;
+            color: #8a5200;
+        }}
+        .inspection-status {{
+            color: #4e6880;
+            font-size: 0.85em;
+        }}
+        .auto-suspect-badge {{
+            display: inline-block;
+            margin: 4px 0;
+            padding: 2px 8px;
+            border-radius: 4px;
+            background: #fff4e5;
+            border: 1px solid #e08a00;
+            color: #8a5200;
+            font-size: 0.75em;
         }}
         .detection-item.sel-selected {{
             background: #e0eff8;
@@ -3274,6 +3329,11 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         async function deleteSelected() {{
+            if (suspectMode) {{
+                // 印付き一覧では、画面でチェックの付いた検出だけを消す
+                const checkedKeys = new Set([...document.querySelectorAll('.detection-select-cb:checked')].map((cb) => cb.dataset.key));
+                selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => checkedKeys.has(key)));
+            }}
             const n = selectedDetectionIds.size;
             if (n === 0) return;
             if (!confirm(`選択した ${{n}} 件を削除しますか?\n\nこの操作は取り消せません。`)) return;
@@ -3391,7 +3451,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const groupEl = radioEl.closest('.label-radios');
             if (!groupEl) return;
             const normalized = label === 'post_detected' ? 'post_detected' : 'detected';
-            const previous = groupEl.dataset.label || 'detected';
+            const previous = groupEl.dataset.label ?? '';
             setDetectionLabelSelection(groupEl, normalized);
             const manageEl = groupEl.closest('.detection-manage-actions');
             const deleteBtn = manageEl ? manageEl.querySelector('.delete-btn') : null;
@@ -3411,11 +3471,29 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 setDetectionLabelSelection(groupEl, normalized);
                 updateBulkDeleteButton(camera);
                 lastDetectionsKey = '';
+                const rec = detectionRecords.find((r) => r.camera === camera && r.id === id);
+                if (rec) {{
+                    rec.label = normalized;
+                    rec.labeled = true;
+                }}
+                updateSuspectButton();
+                if (suspectMode) {{
+                    // 全選択の後にラベルを付けた検出が、一覧から消えた後も選択に残って削除されないようにする
+                    selectedDetectionIds.delete(`${{camera}}::${{id}}`);
+                    renderSelectedDetections();
+                    updateSelectDeleteButton();
+                }}
             }})
             .catch((err) => {{
                 alert('ラベル更新に失敗しました: ' + err.message);
-                setDetectionLabelSelection(groupEl, previous);
-                if (deleteBtn) deleteBtn.style.display = previous === 'detected' ? 'none' : '';
+                if (previous) {{
+                    setDetectionLabelSelection(groupEl, previous);
+                }} else {{
+                    // 印付き一覧の未ラベルは、どちらも未選択に戻す
+                    groupEl.dataset.label = '';
+                    groupEl.querySelectorAll('input[type="radio"]').forEach((radio) => {{ radio.checked = false; }});
+                }}
+                if (deleteBtn) deleteBtn.style.display = previous === 'post_detected' ? '' : 'none';
             }});
         }}
 
@@ -3427,6 +3505,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         let detectionCalendarRange = 'current';
         let selectedDetectionDate = '';
         let selectedDetectionIds = new Set(); // "camera::id" または "manual::path" 形式
+        let suspectMode = false; // 印付き一覧モード（自動判定：流星でないかも・未ラベル）
+        let inspectionPollTimer = null;
+        let inspectionWasRunning = false;
         let detectionCalendarYear = new Date().getFullYear();
         const detectionPollBaseDelay = 5000;
         const detectionPollMaxDelay = 30000;
@@ -3580,6 +3661,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             gridEl.innerHTML = html;
             gridEl.querySelectorAll('.calendar-day').forEach((btn) => {{
                 btn.addEventListener('click', () => {{
+                    exitSuspectMode();
                     selectedDetectionDate = btn.dataset.date || '';
                     renderDetectionCalendar();
                     renderSelectedDetections();
@@ -3591,17 +3673,29 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const listEl = document.getElementById('detection-list');
             const titleEl = document.getElementById('selected-date-title');
             if (!listEl || !titleEl) return;
-            if (!selectedDetectionDate) {{
+            const suspectTitle = '自動判定：流星でないかも（未ラベル）';
+            if (!suspectMode && !selectedDetectionDate) {{
                 titleEl.textContent = '日付を選択してください';
                 listEl.innerHTML = '<div class="detection-item" style="color:#94a3b8">表示する日付を選択してください。</div>';
                 return;
             }}
             const dateItems = detectionRecords
-                .filter((d) => d.time.startsWith(selectedDetectionDate))
+                .filter((d) => suspectMode ? (d.auto_suspect && !d.labeled) : d.time.startsWith(selectedDetectionDate))
                 .sort((a, b) => b.time.localeCompare(a.time));
-            titleEl.textContent = `${{dateLabel(selectedDetectionDate)}} の検出`;
+            if (suspectMode) {{
+                // 再取得で一覧から消えた検出（別の端末で「流星」にした等）を選択に残さない
+                const shownKeys = new Set(dateItems.map((d) => d.source_type === 'manual_recording' ? `manual::${{d.mp4}}` : `${{d.camera}}::${{d.id}}`));
+                selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)));
+            }}
+            const exitBtn = suspectMode
+                ? '<button type="button" class="suspect-exit-btn" onclick="exitSuspectMode(); renderSelectedDetections();">通常表示に戻る</button>'
+                : '';
+            titleEl.innerHTML = suspectMode
+                ? `${{suspectTitle}} ${{dateItems.length}} 件 ${{exitBtn}}`
+                : `${{dateLabel(selectedDetectionDate)}} の検出`;
             if (dateItems.length === 0) {{
-                listEl.innerHTML = '<div class="detection-item" style="color:#94a3b8">この日の検出はありません。</div>';
+                const emptyText = suspectMode ? '印の付いた未ラベルの検出はありません。' : 'この日の検出はありません。';
+                listEl.innerHTML = `<div class="detection-item" style="color:#94a3b8">${{emptyText}}</div>`;
                 return;
             }}
 
@@ -3614,7 +3708,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 cameraLabels[d.camera] = d.camera_display || d.camera;
             }});
 
-            const bulkDeleteButtons = Object.keys(cameraNonMeteorCount)
+            const bulkDeleteButtons = suspectMode ? '' : Object.keys(cameraNonMeteorCount)
                 .filter((camera) => cameraNonMeteorCount[camera] > 0)
                 .map((camera) =>
                     `<button class="bulk-delete-btn" onclick="bulkDeleteNonMeteor('${{camera}}', event)">${{cameraLabels[camera] || camera}}: それ以外を一括削除 (${{cameraNonMeteorCount[camera]}}件)</button>`
@@ -3630,6 +3724,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     ? `<img class="detection-thumb" src="/image/${{encodeURI(d.image)}}" alt="${{cameraLabel}}" loading="lazy" onclick="showImage('${{d.image}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">`
                     : '';
                 const normalizedLabel = d.label === 'post_detected' ? 'post_detected' : 'detected';
+                // 印付き一覧モードでは未ラベルをどちらも未選択で出し、「流星」を押して記録できるようにする
+                const radioLabel = suspectMode && !d.labeled ? '' : normalizedLabel;
+                const suspectBadge = d.auto_suspect ? '<div class="auto-suspect-badge">自動判定：流星でないかも</div>' : '';
                 const radioName = `label-${{cameraKey}}-${{d.id || d.time}}-${{idx}}`.replace(/[^a-zA-Z0-9_-]/g, '_');
                 const videoAction = d.mp4
                     ? `<span class="detection-link" onclick="showVideo('${{d.mp4}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">${{isManualRecording ? 'プレビュー' : 'VIDEO'}}</span>`
@@ -3647,14 +3744,14 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                             </div>
                 ` : `
                             <div class="detection-manage-actions">
-                                <div class="label-radios" data-label="${{normalizedLabel}}">
+                                <div class="label-radios" data-label="${{radioLabel}}">
                                     <label class="label-radio">
-                                        <input type="radio" name="${{radioName}}" value="detected" ${{normalizedLabel === 'detected' ? 'checked' : ''}}
+                                        <input type="radio" name="${{radioName}}" value="detected" ${{radioLabel === 'detected' ? 'checked' : ''}}
                                                onchange="updateDetectionLabel('${{cameraKey}}', '${{d.id}}', 'detected', this)">
                                         <span>流星</span>
                                     </label>
                                     <label class="label-radio">
-                                        <input type="radio" name="${{radioName}}" value="post_detected" ${{normalizedLabel === 'post_detected' ? 'checked' : ''}}
+                                        <input type="radio" name="${{radioName}}" value="post_detected" ${{radioLabel === 'post_detected' ? 'checked' : ''}}
                                                onchange="updateDetectionLabel('${{cameraKey}}', '${{d.id}}', 'post_detected', this)">
                                         <span>それ以外</span>
                                     </label>
@@ -3666,6 +3763,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                            onchange="toggleSelectItem('${{selKey}}', this.checked); this.closest('.detection-item').classList.toggle('sel-selected', this.checked)">`;
                 const bodyContent = `
                         <div class="time">${{d.time}} | ${{cameraLabel}}</div>
+                        ${{suspectBadge}}
                         ${{thumb}}
                         <div>${{metaText}}</div>
                         <div class="detection-actions">
@@ -3690,7 +3788,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             listEl.innerHTML = `
                 <div class="date-group">
                     <div class="date-group-header">
-                        <span>${{dateLabel(selectedDetectionDate)}}</span>
+                        <span>${{suspectMode ? suspectTitle : dateLabel(selectedDetectionDate)}}</span>
                         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items:center;">
                             <button class="select-all-btn" onclick="selectAll()">全選択 / 全解除</button>
                             <button class="select-delete-btn" id="select-delete-btn" onclick="deleteSelected()" disabled>選択した 0 件を削除</button>
@@ -3702,6 +3800,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     </div>
                 </div>
             `;
+            if (suspectMode) updateSelectDeleteButton();
         }}
 
         function syncSelectedDetectionDate() {{
@@ -3731,6 +3830,80 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             syncSelectedDateToCalendarRange();
             renderDetectionCalendar();
             renderSelectedDetections();
+            updateSuspectButton();
+        }}
+
+        // --- 検査（自動判定：流星でないかも） ---
+        function updateSuspectButton() {{
+            const btn = document.getElementById('inspection-suspect-btn');
+            if (!btn) return;
+            const n = detectionRecords.filter((d) => d.auto_suspect && !d.labeled).length;
+            btn.textContent = `流星でないかも（未ラベル） ${{n}} 件`;
+            btn.style.display = n > 0 ? '' : 'none';
+        }}
+
+        function enterSuspectMode() {{
+            suspectMode = true;
+            // 通常表示で選んだ分をモードに持ち込まない
+            selectedDetectionIds.clear();
+            updateSelectDeleteButton();
+            renderSelectedDetections();
+        }}
+
+        function exitSuspectMode() {{
+            if (!suspectMode) return;
+            suspectMode = false;
+            // モードで選んだ分を通常表示に持ち出さない
+            selectedDetectionIds.clear();
+            updateSelectDeleteButton();
+        }}
+
+        function renderInspectionStatus(st) {{
+            const btn = document.getElementById('inspection-start-btn');
+            const el = document.getElementById('inspection-status');
+            if (!btn || !el) return;
+            if (st.running) {{
+                btn.disabled = true;
+                btn.textContent = '検査中…';
+                el.textContent = `${{st.done}} / ${{st.total}} 件（印 ${{st.suspect}}・判定不能 ${{st.skipped}}・エラー ${{st.error}}）`;
+            }} else if (st.in_detection_window) {{
+                btn.disabled = true;
+                btn.textContent = '検査';
+                el.textContent = `検出時間帯のため停止中（未検査 ${{st.pending}} 件）`;
+            }} else {{
+                btn.disabled = false;
+                btn.textContent = '検査';
+                el.textContent = (st.failed ? `検査が途中で止まりました（${{st.failed}}）。` : '') + `未検査 ${{st.pending}} 件`;
+            }}
+        }}
+
+        function refreshInspectionStatus() {{
+            return fetch('/inspection/status', {{ cache: 'no-store' }})
+                .then(r => r.json())
+                .then(st => {{
+                    renderInspectionStatus(st);
+                    // DB は WAL なので /detections_mtime では検査結果の書き込みを拾えない。完了時に取り直す。
+                    // バックグラウンド一時停止中は updateDetections が何もしないので、復帰するまで取り直しを持ち越す
+                    const finished = inspectionWasRunning && !st.running;
+                    if (finished && !dashboardBackgroundPaused) {{
+                        updateDetections();
+                    }}
+                    inspectionWasRunning = !!st.running || (finished && dashboardBackgroundPaused);
+                    if (inspectionPollTimer) {{
+                        clearTimeout(inspectionPollTimer);
+                        inspectionPollTimer = null;
+                    }}
+                    if (inspectionWasRunning || st.in_detection_window) {{
+                        inspectionPollTimer = setTimeout(refreshInspectionStatus, inspectionWasRunning ? 3000 : 60000);
+                    }}
+                }})
+                .catch(err => console.warn('Inspection status fetch error:', err));
+        }}
+
+        function startInspection() {{
+            fetch('/inspection/start', {{ method: 'POST' }})
+                .catch(err => console.warn('Inspection start error:', err))
+                .finally(() => refreshInspectionStatus());
         }}
 
         function updateDetections() {{
@@ -3753,7 +3926,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     detectionPollDelay = detectionPollBaseDelay;
                     totalEl.textContent = data.total;
                     const detectionsKey = (data.recent || []).map(d =>
-                        `${{d.id || ''}}|${{d.camera}}|${{d.camera_display || d.camera}}|${{d.time}}|${{d.confidence}}|${{d.image}}|${{d.mp4}}|${{d.composite_original}}|${{d.label || ''}}|${{d.source_type || ''}}`
+                        `${{d.id || ''}}|${{d.camera}}|${{d.camera_display || d.camera}}|${{d.time}}|${{d.confidence}}|${{d.image}}|${{d.mp4}}|${{d.composite_original}}|${{d.label || ''}}|${{d.source_type || ''}}|${{d.auto_suspect ? 1 : 0}}|${{d.labeled ? 1 : 0}}`
                     ).join('||');
                     if (detectionsKey === lastDetectionsKey) {{
                         return;
@@ -3835,6 +4008,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         if (detectionsPageEnabled) {{
             setupDetectionCalendarControls();
             bootDetectionSection();
+            refreshInspectionStatus();
         }}
         if (cameraPageEnabled) {{
             startCameraSection();

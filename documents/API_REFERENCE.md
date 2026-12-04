@@ -27,6 +27,13 @@ Licensed under the MIT License
 
 ## バージョン履歴
 
+### v3.20.0 - 検出クリップの検査（自動判定：流星でないかも）
+
+- **新規エンドポイント**: `POST /inspection/start`。未ラベル・未削除・未検査の検出クリップを、ダッシュボード内のバックグラウンドスレッドで1件ずつ検査する。検出の時間帯は開始しない（409）。
+- **新規エンドポイント**: `GET /inspection/status`。検査の進捗と、未検査の件数を返す。
+- **拡張**: `GET /detections` の `recent[]` に `auto_suspect`（自動判定で「流星でないかも」の印あり）と `labeled`（DB の生のラベルが空でない）を追加。既存の項目は変更なし。
+- **UI**: 「最近の検出」に「検査」ボタン、進捗表示、「自動判定：流星でないかも」のバッジ、印付き未ラベル検出の一覧モードを追加。
+
 ### v3.17.0 - カメラ単位のマスクリセット
 
 - **新規エンドポイント（カメラ層）**: `POST /reset_mask` — 指定カメラの除外マスクを無効化する。detector の `exclusion_mask` を `None` に戻し、出力ディレクトリ側（`/output/<camera>/masks/<camera>_mask.png`）とホスト `masks/`（`MASK_BUILD_DIR`）の保存済みマスク画像を削除し、pending 状態もクリアする。実行後は `/stats` の `mask_active` が `false` になる。`/update_mask`→`/confirm_mask_update` の対称操作。
@@ -301,6 +308,8 @@ Licensed under the MIT License
 | `/manual_recording/{path}` | DELETE | 手動録画ファイル削除 |
 | `/bulk_delete_non_meteor/{camera_name}` | POST | カメラの非流星検出を一括削除 |
 | `/detection_label` | POST | 検出にラベルを設定 |
+| `/inspection/start` | POST | 未ラベル検出の検査を開始 |
+| `/inspection/status` | GET | 検査の進捗を取得 |
 | `/changelog` | GET | CHANGELOG表示 |
 | `/stats` | GET | 夜別流星統計ページ（HTML） |
 | `/stats_data` | GET | 夜別流星統計データ取得（JSON） |
@@ -492,6 +501,8 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
         "camera1/meteor_20260202_065533.mov"
       ],
       "label": "",
+      "auto_suspect": true,
+      "labeled": false,
       "source_type": ""
     },
     {
@@ -505,6 +516,8 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
       "composite_original": "camera2/meteor_20260202_053218_composite_original.jpg",
       "alternate_clip_paths": [],
       "label": "meteor",
+      "auto_suspect": false,
+      "labeled": true,
       "source_type": ""
     }
   ]
@@ -527,6 +540,8 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
 | `recent[].composite_original` | string | 元画像の比較明合成パス |
 | `recent[].alternate_clip_paths` | array | 同一イベントに紐づく追加クリップパス（例: `.mov` 併存時）。未登録時は空配列 |
 | `recent[].label` | string | 検出ラベル（v1.10.0+、未設定時は空文字） |
+| `recent[].auto_suspect` | boolean | 検査で「自動判定：流星でないかも」の印が付いた検出なら `true`（`detection_inspections.suspect = 1`）。手動録画は常に `false` |
+| `recent[].labeled` | boolean | DB の生の `label` が空でなければ `true`。`label` 項目は未ラベルを `detected` に丸めて返すため、未ラベルかどうかはこちらで判定する。手動録画は常に `false` |
 | `recent[].source_type` | string | 手動録画エントリの場合 `"manual_recording"`、通常検出は空文字（v3.2.1+） |
 
 !!! note "備考"
@@ -1326,6 +1341,76 @@ fetch('/detection_label', {
 **ラベルの活用**:
 - `detected`: 流星として確認済み
 - `post_detected`: 自動検出後に「それ以外」と判定されたもの（`bulk_delete_non_meteor` の削除対象）
+
+---
+
+### POST /inspection/start
+
+**説明**: 未ラベル（`label` が空または NULL）・未削除で、検査結果がまだ無い検出のクリップを、バックグラウンドで1件ずつ検査する。結果は `detection_inspections` テーブルに保存し、`detections.label` には書き込まない。判定の詳細は [DETECTION_STORE.md](DETECTION_STORE.md) と [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) を参照。
+
+- リクエストボディは読まない。パスやファイル名は受け取らず、クリップのパスは DB の `clip_path` だけから決める。
+- 検出の時間帯（`ENABLE_TIME_WINDOW=true` のとき、`LATITUDE` / `LONGITUDE` / `TIMEZONE` から `astro_utils.is_detection_active()` で判定）には開始しない。`ENABLE_TIME_WINDOW` が `true` 以外なら時間帯の制限はかけない。
+- 実行中に検出の時間帯に入ったら、処理中のクリップを終えたところで止まる。残りは次に開始したときに続きから処理する。
+
+**レスポンス**:
+
+| 状況 | Status | ボディ |
+|---|---|---|
+| 開始した | 200 | `{"success": true, "started": true, "total": 123}` |
+| 対象 0 件（スレッドはすぐ終わる） | 200 | `{"success": true, "started": true, "total": 0}` |
+| 実行中 | 409 | `{"success": false, "started": false, "error": "inspection already running", "total": 123}` |
+| 検出の時間帯 | 409 | `{"success": false, "started": false, "error": "detection time window", "total": 0}` |
+| 例外 | 500 | `{"success": false, "error": "..."}` |
+
+**使用例**:
+```bash
+curl -X POST http://localhost:8080/inspection/start | jq
+```
+
+---
+
+### GET /inspection/status
+
+**説明**: 検査の進捗を返す。実行していないときも返る。`Cache-Control: no-store` 付き。
+
+**レスポンスボディ**:
+```json
+{
+  "running": true,
+  "total": 123,
+  "done": 40,
+  "suspect": 12,
+  "skipped": 3,
+  "error": 0,
+  "started_at": "2026-12-04T10:00:00",
+  "finished_at": null,
+  "stopped_by_window": false,
+  "failed": null,
+  "pending": 83,
+  "in_detection_window": false
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `running` | boolean | 検査スレッドが動いているか |
+| `total` | integer | 直近の検査で開始時に取った対象件数 |
+| `done` | integer | 直近の検査で処理済みの件数（判定不能・エラーを含む） |
+| `suspect` | integer | 直近の検査で印（流星でないかも）が付いた件数 |
+| `skipped` | integer | 判定不能の件数（座標なし・フレーム不足・線分が短い・クリップなし・不正なパス） |
+| `error` | integer | 例外で検査できなかった件数 |
+| `started_at` / `finished_at` | string \| null | 直近の検査の開始・終了時刻（ローカル時刻、秒まで） |
+| `stopped_by_window` | boolean | 直近の検査が検出の時間帯に入ったため途中で止まったか |
+| `failed` | string \| null | 直近の検査が、1件ごとの処理の外（時間帯の判定・結果の保存）の例外で途中で止まった場合の理由（`"型: メッセージ"` の先頭200文字）。止まっていなければ `null`。次の開始で `null` に戻る |
+| `pending` | integer | 今の時点で未ラベル・未削除・未検査の件数 |
+| `in_detection_window` | boolean | 今が検出の時間帯か（`true` の間は検査を開始できない） |
+
+ダッシュボードを再起動すると件数は 0 に戻る（保存済みの検査結果は残る）。
+
+**使用例**:
+```bash
+curl -s http://localhost:8080/inspection/status | jq
+```
 
 ---
 

@@ -380,6 +380,14 @@ def create_app() -> Flask:
     def detection_label() -> Response:
         return _dispatch(routes.handle_set_detection_label, path="/detection_label")
 
+    @app.post("/inspection/start")
+    def inspection_start() -> Response:
+        return _dispatch(routes.handle_inspection_start, path="/inspection/start")
+
+    @app.get("/inspection/status")
+    def inspection_status() -> Response:
+        return _dispatch(routes.handle_inspection_status, path="/inspection/status")
+
     @app.post("/bulk_delete_non_meteor/<path:camera_name>")
     def bulk_delete_non_meteor(camera_name: str) -> Response:
         encoded_name = quote(camera_name, safe="")

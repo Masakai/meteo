@@ -15,6 +15,7 @@ from urllib.error import URLError
 from zoneinfo import ZoneInfo
 
 import dashboard_camera_handlers as camera_handlers
+import dashboard_inspection
 from dashboard_config import CAMERAS, DETECTIONS_DIR, GO2RTC_API_URL, VERSION, get_detection_window
 
 try:
@@ -337,6 +338,7 @@ def _build_detections_payload():
 
     try:
         rows = detection_store.query_detections(db)
+        suspect_ids = detection_store.get_inspection_flags(db)
         for row in rows:
             mp4_path = row.get("clip_path", "")
             composite_path = row.get("image_path", "")
@@ -361,6 +363,8 @@ def _build_detections_payload():
                     "mp4": mp4_path,
                     "composite_original": composite_orig_path,
                     "label": _normalize_detection_label(row.get("label", "")),
+                    "auto_suspect": row["id"] in suspect_ids,
+                    "labeled": bool(str(row.get("label") or "").strip()),
                 }
             )
     except Exception:
@@ -396,6 +400,8 @@ def _build_detections_payload():
                             "mp4": relpath,
                             "composite_original": "",
                             "label": "",
+                            "auto_suspect": False,
+                            "labeled": False,
                             "source_type": "manual_recording",
                         }
                     )
@@ -1082,6 +1088,44 @@ def handle_set_detection_label(handler):
         handler.end_headers()
         handler.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
         return True
+
+
+def handle_inspection_start(handler):
+    try:
+        db = _db_path()
+        detection_store.init_db(db)
+        if dashboard_inspection.in_detection_window():
+            code = 409
+            body = {"success": False, "started": False, "error": "detection time window", "total": 0}
+        else:
+            started, total = dashboard_inspection.start(db, DETECTIONS_DIR)
+            if started:
+                code = 200
+                body = {"success": True, "started": True, "total": total}
+            else:
+                code = 409
+                body = {"success": False, "started": False, "error": "inspection already running", "total": total}
+    except Exception as e:
+        logger.exception("Failed to start inspection")
+        code = 500
+        body = {"success": False, "error": str(e)}
+    handler.send_response(code)
+    handler.send_header("Content-type", "application/json")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(body).encode("utf-8"))
+    return True
+
+
+def handle_inspection_status(handler):
+    db = _db_path()
+    detection_store.init_db(db)
+    status = dashboard_inspection.get_status(db)
+    handler.send_response(200)
+    handler.send_header("Content-type", "application/json")
+    handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(status).encode("utf-8"))
+    return True
 
 
 def handle_camera_snapshot(handler):

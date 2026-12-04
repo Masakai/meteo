@@ -171,3 +171,34 @@ def test_render_stats_html_has_five_range_buttons():
     assert "90夜" in html
     assert "180夜" in html
     assert "1年" in html
+
+
+def test_render_dashboard_includes_inspection_ui():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    assert 'id="inspection-start-btn"' in html
+    assert "onclick=\"startInspection()\"" in html
+    assert "fetch('/inspection/start'" in html
+    assert "fetch('/inspection/status'" in html
+    assert "自動判定：流星でないかも" in html
+    assert "検出時間帯のため停止中" in html
+    assert "function enterSuspectMode()" in html
+    assert "function exitSuspectMode()" in html
+    assert "通常表示に戻る" in html
+    enter = html.split("function enterSuspectMode()", 1)[1].split("function exitSuspectMode()", 1)[0]
+    exit_ = html.split("function exitSuspectMode()", 1)[1].split("function renderInspectionStatus", 1)[0]
+    assert "selectedDetectionIds.clear()" in enter
+    assert "selectedDetectionIds.clear()" in exit_
+    assert "selectedDetectionIds.delete(`${camera}::${id}`)" in html
+    assert "d.auto_suspect && !d.labeled" in html
+    assert "suspectMode && !d.labeled ? '' : normalizedLabel" in html
+    # 検査結果だけが変わった再取得でも一覧を描き直す（外すと完了後にバッジが出ない）
+    assert "|${d.auto_suspect ? 1 : 0}|${d.labeled ? 1 : 0}`" in html
+    render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]
+    assert "selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)))" in render
+    delete = html.split("async function deleteSelected()", 1)[1].split("function bulkDeleteNonMeteor", 1)[0]
+    assert ".detection-select-cb:checked" in delete
+    assert "検査が途中で止まりました" in html
