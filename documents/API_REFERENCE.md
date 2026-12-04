@@ -1183,13 +1183,19 @@ curl http://localhost:8080/dashboard_stats | jq
 
 ### POST /bulk_delete_non_meteor/{camera_name}
 
-**説明**: 指定カメラの「それ以外」検出（ラベルが `post_detected` の検出）を一括削除（v1.18.0）
+**説明**: 指定カメラの「それ以外」検出（ラベルが `post_detected` の検出）を一括削除（v1.18.0）。`date` を指定するとその日付の分だけを削除する。ダッシュボードの「それ以外を一括削除」ボタンは、表示中の日付を `date` に入れて呼び出す。
 
 **URLパラメータ**:
 
 | パラメータ | 型 | 説明 | 例 |
 |-----------|-----|------|-----|
 | `camera_name` | string | カメラディレクトリ名 | `camera1` |
+
+**クエリパラメータ**:
+
+| パラメータ | 型 | 必須 | 説明 | 例 |
+|-----------|-----|------|------|-----|
+| `date` | string | No | 削除対象の日付（`YYYY-MM-DD`）。検出時刻（`/detections` の `time`）がこの日付で始まる検出だけを削除する。省略時はカメラの全日付が対象。形式が違うと 500 エラー | `2026-02-02` |
 
 **レスポンス**:
 - Content-Type: `application/json`
@@ -1199,28 +1205,18 @@ curl http://localhost:8080/dashboard_stats | jq
 ```json
 {
   "success": true,
-  "deleted_count": 5,
+  "deleted_count": 2,
   "deleted_detections": [
-    {
-      "time": "2026-02-02 06:55:33",
-      "deleted_files": [
-        "meteor_20260202_065533.mp4",
-        "meteor_20260202_065533_composite.jpg",
-        "meteor_20260202_065533_composite_original.jpg"
-      ]
-    },
-    {
-      "time": "2026-02-02 05:32:18",
-      "deleted_files": [
-        "meteor_20260202_053218.mp4",
-        "meteor_20260202_053218_composite.jpg",
-        "meteor_20260202_053218_composite_original.jpg"
-      ]
-    }
+    "2026-02-02 05:32:18",
+    "2026-02-02 06:55:33"
   ],
-  "message": "5件の非流星検出を削除しました（合計15ファイル）"
+  "message": "camera1 2026-02-02: 2件の「それ以外」を削除しました"
 }
 ```
+
+- `deleted_detections`: 削除した検出の時刻（`YYYY-MM-DD HH:MM:SS`）の配列。並びは `detections.jsonl` の記録順
+- `message`: `date` を省略したときは `"camera1: 2件の「それ以外」を削除しました"` の形になる
+- 動画・画像ファイルは、残っている他の検出から参照されていないものだけを削除する
 
 **エラーレスポンス**:
 ```json
@@ -1234,6 +1230,9 @@ curl http://localhost:8080/dashboard_stats | jq
 ```bash
 # curlで一括削除
 curl -X POST "http://localhost:8080/bulk_delete_non_meteor/camera1" | jq
+
+# 2026-02-02 の分だけ削除
+curl -X POST "http://localhost:8080/bulk_delete_non_meteor/camera1?date=2026-02-02" | jq
 
 # JavaScriptから一括削除
 fetch('/bulk_delete_non_meteor/camera1', {

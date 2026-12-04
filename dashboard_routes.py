@@ -6,6 +6,7 @@ import logging
 from time import time
 import json
 import os
+import re
 from pathlib import Path
 from threading import Event, Lock, Thread
 import threading
@@ -1251,6 +1252,11 @@ def handle_bulk_delete_non_meteor(handler):
             raise ValueError("invalid path")
         camera_name = unquote(camera_part)
 
+        # date=YYYY-MM-DD を指定すると、その日付の検出だけを削除する（省略時は全日付）
+        target_date = parse_qs(urlparse(handler.path).query).get("date", [""])[0]
+        if target_date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", target_date):
+            raise ValueError(f"invalid date: {target_date}")
+
         cam_dir = Path(DETECTIONS_DIR) / camera_name
         if not cam_dir.is_dir():
             raise ValueError(f"camera directory not found: {camera_name}")
@@ -1267,6 +1273,8 @@ def handle_bulk_delete_non_meteor(handler):
             records_by_id = {normalized["id"]: (line, raw, normalized) for line, raw, normalized in records}
             ids_to_delete = []
             for _, _, normalized in records:
+                if target_date and not normalized["time"].startswith(target_date):
+                    continue
                 db_row = detection_store.get_detection_by_id(db, normalized["id"])
                 db_label = db_row.get("label", "") if db_row else ""
                 label = _normalize_detection_label(db_label)
@@ -1306,7 +1314,7 @@ def handle_bulk_delete_non_meteor(handler):
             "success": True,
             "deleted_count": deleted_count,
             "deleted_detections": deleted_detections,
-            "message": f"{camera_name}: {deleted_count}件の「それ以外」を削除しました",
+            "message": f"{camera_name}{' ' + target_date if target_date else ''}: {deleted_count}件の「それ以外」を削除しました",
         }
         handler.wfile.write(json.dumps(response, ensure_ascii=False).encode("utf-8"))
         return True

@@ -3314,10 +3314,13 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         // それ以外を一括削除
+        // 表示中の日付（selectedDetectionDate）の「それ以外」だけを削除する
         function bulkDeleteNonMeteor(camera, event) {{
             event.stopPropagation();
 
-            if (!confirm(`${{camera}}の「それ以外」をすべて削除しますか?\n\nこの操作は取り消せません。`)) {{
+            const targetDate = selectedDetectionDate;
+            if (!targetDate) return;
+            if (!confirm(`${{camera}}の${{dateLabel(targetDate)}}の「それ以外」をすべて削除しますか?\n\nこの操作は取り消せません。`)) {{
                 return;
             }}
 
@@ -3325,7 +3328,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             btn.disabled = true;
             btn.textContent = '削除中...';
 
-            fetch(`/bulk_delete_non_meteor/${{encodeURIComponent(camera)}}`, {{
+            fetch(`/bulk_delete_non_meteor/${{encodeURIComponent(camera)}}?date=${{encodeURIComponent(targetDate)}}`, {{
                 method: 'POST'
             }})
             .then(r => r.json())
@@ -3592,6 +3595,8 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const titleEl = document.getElementById('selected-date-title');
             if (!listEl || !titleEl) return;
             if (!selectedDetectionDate) {{
+                selectedDetectionIds.clear();
+                updateSelectDeleteButton();
                 titleEl.textContent = '日付を選択してください';
                 listEl.innerHTML = '<div class="detection-item" style="color:#94a3b8">表示する日付を選択してください。</div>';
                 return;
@@ -3599,6 +3604,13 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const dateItems = detectionRecords
                 .filter((d) => d.time.startsWith(selectedDetectionDate))
                 .sort((a, b) => b.time.localeCompare(a.time));
+            // 画面に出ていない検出（別の日付・削除済み）を選択から外す
+            const visibleKeys = new Set(dateItems.map((d) =>
+                d.source_type === 'manual_recording' ? `manual::${{d.mp4}}` : `${{d.camera}}::${{d.id}}`
+            ));
+            selectedDetectionIds.forEach((key) => {{
+                if (!visibleKeys.has(key)) selectedDetectionIds.delete(key);
+            }});
             titleEl.textContent = `${{dateLabel(selectedDetectionDate)}} の検出`;
             if (dateItems.length === 0) {{
                 listEl.innerHTML = '<div class="detection-item" style="color:#94a3b8">この日の検出はありません。</div>';
@@ -3702,6 +3714,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     </div>
                 </div>
             `;
+            updateSelectDeleteButton();
         }}
 
         function syncSelectedDetectionDate() {{

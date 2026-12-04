@@ -171,3 +171,21 @@ def test_render_stats_html_has_five_range_buttons():
     assert "90夜" in html
     assert "180夜" in html
     assert "1年" in html
+
+
+def test_render_dashboard_bulk_delete_sends_selected_date():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    assert "/bulk_delete_non_meteor/${encodeURIComponent(camera)}?date=${encodeURIComponent(targetDate)}" in html
+
+
+def test_render_dashboard_prunes_selection_to_visible_detections():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    assert "if (!visibleKeys.has(key)) selectedDetectionIds.delete(key);" in html
