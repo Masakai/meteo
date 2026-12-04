@@ -27,6 +27,11 @@ Licensed under the MIT License
 
 ## バージョン履歴
 
+### 次版（未リリース） - 検査の時間帯制限を廃止
+
+- **変更**: `POST /inspection/start` は検出の時間帯でも開始する（409 `detection time window` を廃止）。実行中に検出の時間帯に入っても止まらない。
+- **削除**: `GET /inspection/status` の `stopped_by_window` と `in_detection_window` を削除。
+
 ### v3.20.0 - 検出クリップの検査（自動判定：流星でないかも）
 
 - **新規エンドポイント**: `POST /inspection/start`。未ラベル・未削除・未検査の検出クリップを、ダッシュボード内のバックグラウンドスレッドで1件ずつ検査する。検出の時間帯は開始しない（409）。
@@ -1348,8 +1353,7 @@ fetch('/detection_label', {
 **説明**: 未ラベル（`label` が空または NULL）・未削除で、検査結果がまだ無い検出のクリップを、バックグラウンドで1件ずつ検査する。結果は `detection_inspections` テーブルに保存し、`detections.label` には書き込まない。判定の詳細は [DETECTION_STORE.md](DETECTION_STORE.md) と [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) を参照。
 
 - リクエストボディは読まない。パスやファイル名は受け取らず、クリップのパスは DB の `clip_path` だけから決める。
-- 検出の時間帯（`ENABLE_TIME_WINDOW=true` のとき、`LATITUDE` / `LONGITUDE` / `TIMEZONE` から `astro_utils.is_detection_active()` で判定）には開始しない。`ENABLE_TIME_WINDOW` が `true` 以外なら時間帯の制限はかけない。
-- 実行中に検出の時間帯に入ったら、処理中のクリップを終えたところで止まる。残りは次に開始したときに続きから処理する。
+- 時間帯の制限はない。検出の時間帯（夜間）でも開始でき、途中で止まらない（次版から。v3.20.0 では検出の時間帯は 409 で開始しなかった）。
 
 **レスポンス**:
 
@@ -1358,7 +1362,6 @@ fetch('/detection_label', {
 | 開始した | 200 | `{"success": true, "started": true, "total": 123}` |
 | 対象 0 件（スレッドはすぐ終わる） | 200 | `{"success": true, "started": true, "total": 0}` |
 | 実行中 | 409 | `{"success": false, "started": false, "error": "inspection already running", "total": 123}` |
-| 検出の時間帯 | 409 | `{"success": false, "started": false, "error": "detection time window", "total": 0}` |
 | 例外 | 500 | `{"success": false, "error": "..."}` |
 
 **使用例**:
@@ -1383,10 +1386,8 @@ curl -X POST http://localhost:8080/inspection/start | jq
   "error": 0,
   "started_at": "2026-12-04T10:00:00",
   "finished_at": null,
-  "stopped_by_window": false,
   "failed": null,
-  "pending": 83,
-  "in_detection_window": false
+  "pending": 83
 }
 ```
 
@@ -1399,10 +1400,8 @@ curl -X POST http://localhost:8080/inspection/start | jq
 | `skipped` | integer | 判定不能の件数（座標なし・フレーム不足・線分が短い・クリップなし・不正なパス） |
 | `error` | integer | 例外で検査できなかった件数 |
 | `started_at` / `finished_at` | string \| null | 直近の検査の開始・終了時刻（ローカル時刻、秒まで） |
-| `stopped_by_window` | boolean | 直近の検査が検出の時間帯に入ったため途中で止まったか |
-| `failed` | string \| null | 直近の検査が、1件ごとの処理の外（時間帯の判定・結果の保存）の例外で途中で止まった場合の理由（`"型: メッセージ"` の先頭200文字）。止まっていなければ `null`。次の開始で `null` に戻る |
+| `failed` | string \| null | 直近の検査が、1件ごとの処理の外（結果の保存など）の例外で途中で止まった場合の理由（`"型: メッセージ"` の先頭200文字）。止まっていなければ `null`。次の開始で `null` に戻る |
 | `pending` | integer | 今の時点で未ラベル・未削除・未検査の件数 |
-| `in_detection_window` | boolean | 今が検出の時間帯か（`true` の間は検査を開始できない） |
 
 ダッシュボードを再起動すると件数は 0 に戻る（保存済みの検査結果は残る）。
 

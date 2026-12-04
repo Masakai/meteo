@@ -458,16 +458,15 @@ sequenceDiagram
     participant FS as /output/camera{i}/
 
     Browser->>Routes: POST /inspection/start
-    Routes->>Insp: in_detection_window() / start()
+    Routes->>Insp: start()
     Insp->>Store: list_uninspected()
     Routes-->>Browser: {started: true, total}
     loop 対象1件ずつ（新しい順）
-        Insp->>Insp: 検出の時間帯なら停止
         Insp->>FS: clip_path を resolve() して DETECTIONS_DIR 配下か確認 → 読み込み
         Insp->>Store: save_inspection()（INSERT OR IGNORE）
     end
     Browser->>Routes: GET /inspection/status（3秒ごと）
-    Routes-->>Browser: {running, done, suspect, pending, in_detection_window, ...}
+    Routes-->>Browser: {running, done, suspect, pending, failed, ...}
     Browser->>Routes: GET /detections（完了時）
     Routes-->>Browser: recent[].auto_suspect / labeled
 ```

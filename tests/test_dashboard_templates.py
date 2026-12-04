@@ -184,7 +184,7 @@ def test_render_dashboard_includes_inspection_ui():
     assert "fetch('/inspection/start'" in html
     assert "fetch('/inspection/status'" in html
     assert "自動判定：流星でないかも" in html
-    assert "検出時間帯のため停止中" in html
+    assert "検出時間帯のため停止中" not in html
     assert "function enterSuspectMode()" in html
     assert "function exitSuspectMode()" in html
     assert "通常表示に戻る" in html

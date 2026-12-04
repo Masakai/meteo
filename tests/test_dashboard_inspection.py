@@ -143,26 +143,9 @@ def test_read_frames_drops_duplicates(tmp_path):
     assert frames[0].shape == (32, 32)
 
 
-class TestInDetectionWindow:
-    def test_disabled_window_never_blocks(self, monkeypatch):
-        monkeypatch.setenv("ENABLE_TIME_WINDOW", "false")
-        monkeypatch.setattr(insp, "is_detection_active", lambda *a: pytest.fail("should not be called"))
-        assert insp.in_detection_window() is False
-
-    def test_uses_env_location(self, monkeypatch):
-        calls = []
-        monkeypatch.setenv("ENABLE_TIME_WINDOW", "true")
-        monkeypatch.setenv("LATITUDE", "40.0")
-        monkeypatch.setenv("LONGITUDE", "140.0")
-        monkeypatch.setenv("TIMEZONE", "Asia/Tokyo")
-        monkeypatch.setattr(insp, "is_detection_active", lambda *a: calls.append(a) or (True, None, None))
-        assert insp.in_detection_window() is True
-        assert calls == [(40.0, 140.0, "Asia/Tokyo")]
-
-
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    """検出 DB とクリップの置き場を作り、nice・休止・時間帯判定を差し替える。"""
+    """検出 DB とクリップの置き場を作り、nice・休止を差し替える。"""
     detections_dir = tmp_path / "detections"
     cam_dir = detections_dir / "cam1"
     cam_dir.mkdir(parents=True)
@@ -171,7 +154,6 @@ def env(tmp_path, monkeypatch):
     nice_calls = []
     monkeypatch.setattr(insp.os, "nice", lambda n: nice_calls.append(n))
     monkeypatch.setattr(insp.time, "sleep", lambda s: None)
-    monkeypatch.setattr(insp, "in_detection_window", lambda: False)
     return {"dir": detections_dir, "cam_dir": cam_dir, "db": db, "nice": nice_calls}
 
 
@@ -240,8 +222,8 @@ class TestWorker:
         status = insp.get_status(env["db"])
         assert (status["running"], status["total"], status["done"], status["suspect"],
                 status["skipped"], status["error"], status["pending"]) == (False, 3, 3, 1, 1, 0, 0)
-        assert status["finished_at"] and status["stopped_by_window"] is False
-        assert status["in_detection_window"] is False
+        assert status["finished_at"]
+        assert "in_detection_window" not in status
 
     def test_exception_becomes_error_and_continues(self, env, monkeypatch):
         _add_records(env, [
@@ -295,63 +277,29 @@ class TestWorker:
         monkeypatch.setattr(insp, "inspect_clip", lambda *a: pytest.fail("should not inspect"))
         assert _run(env) == (True, 0)
 
-    def test_stops_when_detection_window_starts(self, env, monkeypatch):
-        _add_records(env, [
-            {"id": "a", "timestamp": "2024-01-01T00:00:00", "clip_path": _make_clip(env, "a.mp4")},
-            {"id": "b", "timestamp": "2024-01-02T00:00:00", "clip_path": _make_clip(env, "b.mp4")},
-        ])
-        answers = iter([False, True])
-        monkeypatch.setattr(insp, "in_detection_window", lambda: next(answers, True))
-        monkeypatch.setattr(insp, "inspect_clip",
-                            lambda *a: {"status": "ok", "coverage": 0.9, "suspect": 0, "detail": ""})
-        _run(env)
-        assert list(_rows(env["db"])) == ["b"]
-        status = insp.get_status(env["db"])
-        assert status["running"] is False
-        assert status["stopped_by_window"] is True
-        assert (status["done"], status["pending"]) == (1, 1)
-
-    @pytest.mark.parametrize("where", ["window", "save"])
-    def test_outer_exception_is_logged_and_reported(self, env, monkeypatch, caplog, where):
+    def test_outer_exception_is_logged_and_reported(self, env, monkeypatch, caplog):
         _add_records(env, [{"id": "a", "timestamp": "2024-01-01T00:00:00", "clip_path": _make_clip(env, "a.mp4")}])
         monkeypatch.setattr(insp, "inspect_clip",
                             lambda *a: {"status": "ok", "coverage": 0.9, "suspect": 0, "detail": ""})
 
-        calls = []
-
         def boom(*a):
-            # 1回目（ワーカー内）だけ失敗させ、get_status からの呼び出しは通す
-            calls.append(a)
-            if len(calls) == 1:
-                raise ValueError("could not convert string to float: 'abc'")
-            return False
-        if where == "window":
-            monkeypatch.setattr(insp, "in_detection_window", boom)
-        else:
-            monkeypatch.setattr(insp.detection_store, "save_inspection", boom)
+            raise ValueError("database is locked")
+        monkeypatch.setattr(insp.detection_store, "save_inspection", boom)
         with caplog.at_level("ERROR", logger="dashboard_inspection"):
             _run(env)
         assert "inspection aborted" in caplog.text
         status = insp.get_status(env["db"])
         assert status["running"] is False
-        assert status["failed"] == "ValueError: could not convert string to float: 'abc'"
+        assert status["failed"] == "ValueError: database is locked"
         assert status["finished_at"]
 
         # 次の開始はでき、失敗の表示は消える
         monkeypatch.undo()
         monkeypatch.setattr(insp.os, "nice", lambda n: None)
         monkeypatch.setattr(insp.time, "sleep", lambda s: None)
-        monkeypatch.setattr(insp, "in_detection_window", lambda: False)
         monkeypatch.setattr(insp, "inspect_clip",
                             lambda *a: {"status": "ok", "coverage": 0.9, "suspect": 0, "detail": ""})
         assert _run(env) == (True, 1)
         status = insp.get_status(env["db"])
         assert status["failed"] is None
         assert status["done"] == 1
-
-    def test_warns_when_astro_utils_missing(self, env, monkeypatch, caplog):
-        monkeypatch.setattr(insp, "is_detection_active", None)
-        monkeypatch.setattr(insp, "inspect_clip", lambda *a: pytest.fail("should not inspect"))
-        with caplog.at_level("WARNING", logger="dashboard_inspection"):
-            assert _run(env) == (True, 0)
-        assert "astro_utils を読み込めない" in caplog.text

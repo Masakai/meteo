@@ -3870,10 +3870,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 btn.disabled = true;
                 btn.textContent = '検査中…';
                 el.textContent = `${{st.done}} / ${{st.total}} 件（印 ${{st.suspect}}・判定不能 ${{st.skipped}}・エラー ${{st.error}}）`;
-            }} else if (st.in_detection_window) {{
-                btn.disabled = true;
-                btn.textContent = '検査';
-                el.textContent = `検出時間帯のため停止中（未検査 ${{st.pending}} 件）`;
             }} else {{
                 btn.disabled = false;
                 btn.textContent = '検査';
@@ -3897,8 +3893,8 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                         clearTimeout(inspectionPollTimer);
                         inspectionPollTimer = null;
                     }}
-                    if (inspectionWasRunning || st.in_detection_window) {{
-                        inspectionPollTimer = setTimeout(refreshInspectionStatus, inspectionWasRunning ? 3000 : 60000);
+                    if (inspectionWasRunning) {{
+                        inspectionPollTimer = setTimeout(refreshInspectionStatus, 3000);
                     }}
                 }})
                 .catch(err => console.warn('Inspection status fetch error:', err));

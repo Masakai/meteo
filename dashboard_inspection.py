@@ -17,11 +17,6 @@ import numpy as np
 
 import detection_store
 
-try:
-    from astro_utils import is_detection_active
-except ImportError:
-    is_detection_active = None
-
 logger = logging.getLogger(__name__)
 
 ALGO_VERSION = "seg_clean_v1"
@@ -121,21 +116,11 @@ def inspect_clip(clip_abs_path, start_point, end_point):
     return result("ok", coverage=coverage, suspect=1 if coverage < SUSPECT_BELOW else 0)
 
 
-def in_detection_window():
-    """検出の時間帯なら True。ENABLE_TIME_WINDOW が false（終日検出）の場合は制限しない。"""
-    if os.environ.get("ENABLE_TIME_WINDOW", "true").lower() != "true" or is_detection_active is None:
-        return False
-    latitude = float(os.environ.get("LATITUDE", "35.3606"))
-    longitude = float(os.environ.get("LONGITUDE", "138.7274"))
-    timezone = os.environ.get("TIMEZONE", "Asia/Tokyo")
-    return is_detection_active(latitude, longitude, timezone)[0]
-
-
 _lock = threading.Lock()
 _thread = None
 _state = {
     "running": False, "total": 0, "done": 0, "suspect": 0, "skipped": 0, "error": 0,
-    "started_at": None, "finished_at": None, "stopped_by_window": False, "failed": None,
+    "started_at": None, "finished_at": None, "failed": None,
 }
 
 
@@ -145,14 +130,11 @@ def start(db_path, detections_dir):
     with _lock:
         if _thread is not None and _thread.is_alive():
             return False, _state["total"]
-        if is_detection_active is None:
-            # import 時はまだログの出力先が設定されていないので、開始のたびにここで出す
-            logger.warning("inspection: astro_utils を読み込めないため、検出の時間帯でも検査を止めない")
         targets = detection_store.list_uninspected(db_path)
         _state.update({
             "running": True, "total": len(targets), "done": 0, "suspect": 0, "skipped": 0, "error": 0,
             "started_at": datetime.now().isoformat(timespec="seconds"), "finished_at": None,
-            "stopped_by_window": False, "failed": None,
+            "failed": None,
         })
         _thread = threading.Thread(
             target=_worker, args=(db_path, detections_dir, targets), name="detection-inspection", daemon=True
@@ -182,11 +164,6 @@ def _worker(db_path, detections_dir, targets):
     logger.info("inspection started: targets=%d", len(targets))
     try:
         for target in targets:
-            if in_detection_window():
-                with _lock:
-                    _state["stopped_by_window"] = True
-                logger.info("inspection stopped: detection time window started")
-                break
             t0 = time.monotonic()
             try:
                 res = _inspect_target(detections_root, target)
@@ -204,7 +181,7 @@ def _worker(db_path, detections_dir, targets):
             # 処理にかかった時間と同じだけ休み、平均の CPU 使用を抑える
             time.sleep(time.monotonic() - t0)
     except Exception as e:
-        # 時間帯の判定（LATITUDE が不正など）や保存（database is locked など）の失敗で止まった理由を残す
+        # 保存の失敗（database is locked など）で止まった理由を残す
         logger.exception("inspection aborted")
         with _lock:
             _state["failed"] = f"{type(e).__name__}: {e}"[:200]
@@ -219,5 +196,4 @@ def get_status(db_path):
     with _lock:
         status = dict(_state)
     status["pending"] = detection_store.count_uninspected(db_path)
-    status["in_detection_window"] = in_detection_window()
     return status

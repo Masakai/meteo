@@ -1095,17 +1095,13 @@ def handle_inspection_start(handler):
     try:
         db = _db_path()
         detection_store.init_db(db)
-        if dashboard_inspection.in_detection_window():
-            code = 409
-            body = {"success": False, "started": False, "error": "detection time window", "total": 0}
+        started, total = dashboard_inspection.start(db, DETECTIONS_DIR)
+        if started:
+            code = 200
+            body = {"success": True, "started": True, "total": total}
         else:
-            started, total = dashboard_inspection.start(db, DETECTIONS_DIR)
-            if started:
-                code = 200
-                body = {"success": True, "started": True, "total": total}
-            else:
-                code = 409
-                body = {"success": False, "started": False, "error": "inspection already running", "total": total}
+            code = 409
+            body = {"success": False, "started": False, "error": "inspection already running", "total": total}
     except Exception as e:
         logger.exception("Failed to start inspection")
         code = 500

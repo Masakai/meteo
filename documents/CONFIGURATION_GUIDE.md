@@ -139,7 +139,7 @@ docker-compose.ymlで設定される環境変数:
 | `LATITUDE` | `35.3606` | 観測地の緯度 |
 | `LONGITUDE` | `138.7274` | 観測地の経度 |
 | `TIMEZONE` | `Asia/Tokyo` | タイムゾーン名 |
-| `ENABLE_TIME_WINDOW` | `false`（検査は `true`） | 天文薄暮時間帯制限。`true` のとき、検出の時間帯（日没〜日出）は「検査」ボタンの検査を始めず、実行中なら止める。未設定時は `/detection_window` の `enabled` では `false`、検査では `true` として扱う。`generate_compose.py` はカメラコンテナと同じ値（既定 `true`）をダッシュボードにも渡す |
+| `ENABLE_TIME_WINDOW` | `false` | 天文薄暮時間帯制限（カメラコンテナ側のデフォルトは `true`） |
 | `CAMERA1_NAME` | - | カメラ1の**内部名**（ディレクトリ名・SQLite の `camera` 列に使われる） |
 | `CAMERA1_NAME_DISPLAY` | - | カメラ1の**表示名**（ダッシュボード UI 専用。保存先ディレクトリや `runtime_settings` のファイル名には使われない） |
 | `CAMERA1_URL` | - | カメラ1のURL |
