@@ -35,4 +35,7 @@ exclude =
     __pycache__,
     site,
     .claude,
-    .git
+    .git,
+    # ローカルの作業用ディレクトリ（未追跡）
+    brag-output,
+    masks
