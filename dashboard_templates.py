@@ -3374,10 +3374,13 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         // それ以外を一括削除
+        // 表示中の日付（selectedDetectionDate）の「それ以外」だけを削除する
         function bulkDeleteNonMeteor(camera, event) {{
             event.stopPropagation();
 
-            if (!confirm(`${{camera}}の「それ以外」をすべて削除しますか?\n\nこの操作は取り消せません。`)) {{
+            const targetDate = selectedDetectionDate;
+            if (!targetDate) return;
+            if (!confirm(`${{camera}}の${{dateLabel(targetDate)}}の「それ以外」をすべて削除しますか?\n\nこの操作は取り消せません。`)) {{
                 return;
             }}
 
@@ -3385,7 +3388,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             btn.disabled = true;
             btn.textContent = '削除中...';
 
-            fetch(`/bulk_delete_non_meteor/${{encodeURIComponent(camera)}}`, {{
+            fetch(`/bulk_delete_non_meteor/${{encodeURIComponent(camera)}}?date=${{encodeURIComponent(targetDate)}}`, {{
                 method: 'POST'
             }})
             .then(r => r.json())
@@ -3675,6 +3678,8 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             if (!listEl || !titleEl) return;
             const suspectTitle = '自動判定：流星でないかも（未ラベル）';
             if (!suspectMode && !selectedDetectionDate) {{
+                selectedDetectionIds.clear();
+                updateSelectDeleteButton();
                 titleEl.textContent = '日付を選択してください';
                 listEl.innerHTML = '<div class="detection-item" style="color:#94a3b8">表示する日付を選択してください。</div>';
                 return;
@@ -3682,11 +3687,10 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const dateItems = detectionRecords
                 .filter((d) => suspectMode ? (d.auto_suspect && !d.labeled) : d.time.startsWith(selectedDetectionDate))
                 .sort((a, b) => b.time.localeCompare(a.time));
-            if (suspectMode) {{
-                // 再取得で一覧から消えた検出（別の端末で「流星」にした等）を選択に残さない
-                const shownKeys = new Set(dateItems.map((d) => d.source_type === 'manual_recording' ? `manual::${{d.mp4}}` : `${{d.camera}}::${{d.id}}`));
-                selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)));
-            }}
+            // 画面に出ていない検出（別の日付・削除済み・別の端末で「流星」にした等）を選択から外す
+            const shownKeys = new Set(dateItems.map((d) => d.source_type === 'manual_recording' ? `manual::${{d.mp4}}` : `${{d.camera}}::${{d.id}}`));
+            selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)));
+            updateSelectDeleteButton();
             const exitBtn = suspectMode
                 ? '<button type="button" class="suspect-exit-btn" onclick="exitSuspectMode(); renderSelectedDetections();">通常表示に戻る</button>'
                 : '';
@@ -3800,7 +3804,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     </div>
                 </div>
             `;
-            if (suspectMode) updateSelectDeleteButton();
+            updateSelectDeleteButton();
         }}
 
         function syncSelectedDetectionDate() {{

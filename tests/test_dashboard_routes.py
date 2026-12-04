@@ -640,6 +640,49 @@ def test_handle_bulk_delete_non_meteor_success(monkeypatch, tmp_path, sqlite_db)
     assert item["timestamp"] == "2026-02-07T22:00:01"
 
 
+def test_handle_bulk_delete_non_meteor_limits_to_date(monkeypatch, tmp_path, sqlite_db):
+    """date を指定すると、その日付の「それ以外」だけを削除し、他の日付は残す。"""
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    raw_day1 = {"timestamp": "2026-02-07T22:00:00", "confidence": 0.9}
+    raw_day2 = {"timestamp": "2026-02-08T01:00:00", "confidence": 0.8}
+    (cam_dir / "detections.jsonl").write_text(
+        json.dumps(raw_day1) + "\n" + json.dumps(raw_day2) + "\n",
+        encoding="utf-8",
+    )
+    detection_store.sync_camera_from_jsonl(
+        "camera1", cam_dir, sqlite_db, dr._normalize_detection_record
+    )
+    for raw in (raw_day1, raw_day2):
+        norm = dr._normalize_detection_record("camera1", cam_dir, raw)
+        detection_store.set_label(sqlite_db, norm["id"], "post_detected")
+
+    handler = _DummyHandler("/bulk_delete_non_meteor/camera1?date=2026-02-08")
+    assert dr.handle_bulk_delete_non_meteor(handler) is True
+    assert handler.status == 200
+    payload = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    assert payload["success"] is True
+    assert payload["deleted_count"] == 1
+    assert payload["deleted_detections"] == ["2026-02-08 01:00:00"]
+
+    remained = (cam_dir / "detections.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert [json.loads(line)["timestamp"] for line in remained] == ["2026-02-07T22:00:00"]
+
+
+def test_handle_bulk_delete_non_meteor_rejects_invalid_date(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    (cam_dir / "detections.jsonl").write_text("", encoding="utf-8")
+
+    handler = _DummyHandler("/bulk_delete_non_meteor/camera1?date=2026-02")
+    assert dr.handle_bulk_delete_non_meteor(handler) is True
+    assert handler.status == 500
+    payload = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    assert payload["success"] is False
+
+
 def test_handle_delete_detection_keeps_shared_files_for_other_record(monkeypatch, tmp_path, sqlite_db):
     monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
     cam_dir = tmp_path / "camera1"

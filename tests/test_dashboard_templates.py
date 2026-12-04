@@ -202,3 +202,23 @@ def test_render_dashboard_includes_inspection_ui():
     delete = html.split("async function deleteSelected()", 1)[1].split("function bulkDeleteNonMeteor", 1)[0]
     assert ".detection-select-cb:checked" in delete
     assert "検査が途中で止まりました" in html
+
+
+def test_render_dashboard_bulk_delete_sends_selected_date():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    assert "/bulk_delete_non_meteor/${encodeURIComponent(camera)}?date=${encodeURIComponent(targetDate)}" in html
+
+
+def test_render_dashboard_prunes_selection_to_visible_detections():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]
+    # 通常表示でも印付き一覧でも、画面に出ていない検出を選択から外す
+    assert "selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)))" in render

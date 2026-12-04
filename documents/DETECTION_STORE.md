@@ -72,7 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_active    ON detections(deleted) WHERE deleted = 
 | `image_path` | TEXT | コンポジット画像のパス |
 | `composite_original_path` | TEXT | 元画像の比較明合成パス |
 | `alternate_clip_paths` | TEXT | 追加クリップパス（JSON配列として保存） |
-| `label` | TEXT | ラベル（`""` / `"meteor"` / `"non-meteor"` 等、v1.10.0+） |
+| `label` | TEXT | ラベル。`""`（未設定。画面では「流星」扱い）/ `"detected"`（流星）/ `"post_detected"`（それ以外）。`POST /detection_label` はこの2値以外を受け付けない（v1.10.0+） |
 | `deleted` | INTEGER | 論理削除フラグ（0=アクティブ、1=削除済み） |
 | `raw_json` | TEXT | JSONL の元レコード全文（監査・再解析用） |
 
