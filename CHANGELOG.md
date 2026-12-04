@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.20.1] - 2026-12-04
+### Changed
+- 「検査」ボタンの時間帯制限を廃止した。検出の時間帯（夜間）でも検査を開始でき、途中で時間帯に入っても止まらない。`POST /inspection/start` の 409 `detection time window` を廃止し、`GET /inspection/status` から `stopped_by_window`・`in_detection_window` を削除した。夜間に実行したときの検出への影響（フレーム落ち）は未計測。
+- 一括削除（「それ以外を一括削除」）を表示中の日付に限定し、画面に出ていない検出を選択から外すようにした（通常表示・印付き一覧の両方）。
+- flake8 の対象からローカル作業用ディレクトリ（`brag-output`・`masks`）を除外した。
+
 ## [3.20.0] - 2026-12-04
 ### Added
 - 検出一覧に「検査」ボタンを追加した。未ラベル・未削除・未検査の検出クリップを、ダッシュボード内のバックグラウンドスレッドで1件ずつオフライン検査し、流星らしくないものに「自動判定：流星でないかも」の印を付ける。印を付けるだけで、削除は人が確認して行う。検出の時間帯は開始しない（409）。設計書は `documents/designs/2026-12-04-detection-inspection-button.md`、レビューは `documents/reviews/2026-12-04-detection-inspection-button.md`。

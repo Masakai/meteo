@@ -4,7 +4,7 @@ Dashboard configuration and environment setup.
 
 import os
 
-VERSION = "3.20.0"
+VERSION = "3.20.1"
 
 # 検出時間の取得用
 try:

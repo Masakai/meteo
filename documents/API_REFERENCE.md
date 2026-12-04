@@ -27,7 +27,7 @@ Licensed under the MIT License
 
 ## バージョン履歴
 
-### 次版（未リリース） - 検査の時間帯制限を廃止
+### v3.20.1 - 検査の時間帯制限を廃止
 
 - **変更**: `POST /inspection/start` は検出の時間帯でも開始する（409 `detection time window` を廃止）。実行中に検出の時間帯に入っても止まらない。
 - **削除**: `GET /inspection/status` の `stopped_by_window` と `in_detection_window` を削除。
@@ -1353,7 +1353,7 @@ fetch('/detection_label', {
 **説明**: 未ラベル（`label` が空または NULL）・未削除で、検査結果がまだ無い検出のクリップを、バックグラウンドで1件ずつ検査する。結果は `detection_inspections` テーブルに保存し、`detections.label` には書き込まない。判定の詳細は [DETECTION_STORE.md](DETECTION_STORE.md) と [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) を参照。
 
 - リクエストボディは読まない。パスやファイル名は受け取らず、クリップのパスは DB の `clip_path` だけから決める。
-- 時間帯の制限はない。検出の時間帯（夜間）でも開始でき、途中で止まらない（次版から。v3.20.0 では検出の時間帯は 409 で開始しなかった）。
+- 時間帯の制限はない。検出の時間帯（夜間）でも開始でき、途中で止まらない（v3.20.1 から。v3.20.0 では検出の時間帯は 409 で開始しなかった）。
 
 **レスポンス**:
 
