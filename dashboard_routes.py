@@ -339,7 +339,9 @@ def _build_detections_payload():
 
     try:
         rows = detection_store.query_detections(db)
-        suspect_ids = detection_store.get_inspection_flags(db)
+        suspect_ids = detection_store.get_inspection_flags(
+            db, dashboard_inspection.load_suspect_below(DETECTIONS_DIR)
+        )
         for row in rows:
             mp4_path = row.get("clip_path", "")
             composite_path = row.get("image_path", "")
@@ -759,6 +761,12 @@ def handle_detections_mtime(handler):
         mtime = db.stat().st_mtime if db.exists() else 0
     except OSError:
         mtime = 0
+    # しきい値の変更でも印が変わるので、開いている一覧に取り直させる
+    settings_file = Path(DETECTIONS_DIR) / dashboard_inspection.SETTINGS_FILE
+    try:
+        mtime = max(mtime, settings_file.stat().st_mtime)
+    except OSError:
+        pass
     handler.wfile.write(json.dumps({"mtime": mtime}).encode("utf-8"))
     return True
 
@@ -1123,6 +1131,46 @@ def handle_inspection_status(handler):
     handler.end_headers()
     handler.wfile.write(json.dumps(status).encode("utf-8"))
     return True
+
+
+def _send_inspection_settings(handler, suspect_below):
+    db = _db_path()
+    detection_store.init_db(db)
+    body = {
+        "success": True,
+        "suspect_below": suspect_below,
+        "default_suspect_below": dashboard_inspection.DEFAULT_SUSPECT_BELOW,
+        "suspect_count": detection_store.count_inspection_flags(db, suspect_below),
+    }
+    handler.send_response(200)
+    handler.send_header("Content-type", "application/json")
+    handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(body).encode("utf-8"))
+    return True
+
+
+def handle_inspection_settings_get(handler):
+    return _send_inspection_settings(handler, dashboard_inspection.load_suspect_below(DETECTIONS_DIR))
+
+
+def handle_inspection_settings_post(handler):
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        payload = json.loads(handler.rfile.read(length).decode("utf-8"))
+        if not isinstance(payload, dict) or "suspect_below" not in payload:
+            raise ValueError("suspect_below is required")
+        value = dashboard_inspection.save_suspect_below(DETECTIONS_DIR, payload["suspect_below"])
+    except ValueError as e:
+        # json.JSONDecodeError / UnicodeDecodeError も ValueError の派生
+        handler.send_response(400)
+        handler.send_header("Content-type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+        return True
+    logger.info("inspection settings saved: suspect_below=%s", value)
+    _refresh_detection_cache(force=True)
+    return _send_inspection_settings(handler, value)
 
 
 def handle_camera_snapshot(handler):

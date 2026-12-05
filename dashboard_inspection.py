@@ -6,7 +6,9 @@
 
 import json
 import logging
+import math
 import os
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -23,7 +25,9 @@ ALGO_VERSION = "seg_clean_v1"
 DIFF_THR = 20
 OSD_BOX = (0, 0, 470, 70)  # 半解像度での日時表示の領域 (x0, y0, x1, y1)。2560 幅の映像のみ
 CLEAN_OFFSETS = (-30, -20, 20, 30)  # 対照線を線分の法線方向にずらす量（半解像度 px）
-SUSPECT_BELOW = 0.5
+DEFAULT_SUSPECT_BELOW = 0.5
+# DETECTIONS_DIR からの相対パス。runtime_settings/ はカメラ設定（camera{i}.json）と同じ置き場
+SETTINGS_FILE = Path("runtime_settings") / "inspection.json"
 MIN_UNIQUE_FRAMES = 5
 SCALE = 0.5
 
@@ -97,9 +101,55 @@ def segment_clean_coverage(over, start, end):
     return round(float((lit(0) & ~others).any(axis=0).mean()), 3)
 
 
+def validate_suspect_below(value):
+    """しきい値を検証して float で返す。0〜1 の有限の数値以外は ValueError。"""
+    # bool は int の派生なので明示的に弾く。文字列は数値として扱わない
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("suspect_below must be a number")
+    try:
+        value = float(value)
+    except OverflowError:
+        # float に収まらない巨大な整数（OverflowError は ValueError の派生ではない）
+        raise ValueError("suspect_below must be between 0 and 1")
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("suspect_below must be between 0 and 1")
+    return value
+
+
+def load_suspect_below(detections_dir):
+    """保存済みのしきい値を返す。ファイルが無い・壊れている・範囲外なら既定値。"""
+    path = Path(detections_dir) / SETTINGS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return validate_suspect_below(data["suspect_below"])
+    except FileNotFoundError:
+        return DEFAULT_SUSPECT_BELOW
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("inspection: invalid settings file, using default: %s", path)
+        return DEFAULT_SUSPECT_BELOW
+
+
+def save_suspect_below(detections_dir, value):
+    """しきい値を検証して保存し、保存した値を返す。一時ファイルに書いてから置き換える。"""
+    value = validate_suspect_below(value)
+    path = Path(detections_dir) / SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".inspection.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"suspect_below": value}, f)
+        # mkstemp は 0600 で作る。ホストから中身を確かめられるよう detections.db と同じ 0644 にする
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return value
+
+
 def inspect_clip(clip_abs_path, start_point, end_point):
-    def result(status, coverage=None, suspect=0, detail=""):
-        return {"status": status, "coverage": coverage, "suspect": suspect, "detail": detail}
+    def result(status, coverage=None, detail=""):
+        return {"status": status, "coverage": coverage, "detail": detail}
 
     if not start_point or not end_point or len(start_point) != 2 or len(end_point) != 2:
         return result("skipped", detail="no_points")
@@ -113,7 +163,7 @@ def inspect_clip(clip_abs_path, start_point, end_point):
     coverage = segment_clean_coverage(over, start, end)
     if coverage is None:
         return result("skipped", detail="short_segment")
-    return result("ok", coverage=coverage, suspect=1 if coverage < SUSPECT_BELOW else 0)
+    return result("ok", coverage=coverage)
 
 
 _lock = threading.Lock()
@@ -131,13 +181,14 @@ def start(db_path, detections_dir):
         if _thread is not None and _thread.is_alive():
             return False, _state["total"]
         targets = detection_store.list_uninspected(db_path)
+        suspect_below = load_suspect_below(detections_dir)
         _state.update({
             "running": True, "total": len(targets), "done": 0, "suspect": 0, "skipped": 0, "error": 0,
             "started_at": datetime.now().isoformat(timespec="seconds"), "finished_at": None,
             "failed": None,
         })
         _thread = threading.Thread(
-            target=_worker, args=(db_path, detections_dir, targets), name="detection-inspection", daemon=True
+            target=_worker, args=(db_path, detections_dir, targets, suspect_below), name="detection-inspection", daemon=True
         )
         _thread.start()
         return True, len(targets)
@@ -145,17 +196,17 @@ def start(db_path, detections_dir):
 
 def _inspect_target(detections_root, target):
     if not target.get("clip_path"):
-        return {"status": "skipped", "coverage": None, "suspect": 0, "detail": "clip_missing"}
+        return {"status": "skipped", "coverage": None, "detail": "clip_missing"}
     abs_path = (detections_root / target["clip_path"]).resolve()
     if detections_root not in abs_path.parents:
-        return {"status": "skipped", "coverage": None, "suspect": 0, "detail": "bad_path"}
+        return {"status": "skipped", "coverage": None, "detail": "bad_path"}
     if not abs_path.is_file():
-        return {"status": "skipped", "coverage": None, "suspect": 0, "detail": "clip_missing"}
+        return {"status": "skipped", "coverage": None, "detail": "clip_missing"}
     raw = json.loads(target.get("raw_json") or "{}")
     return inspect_clip(abs_path, raw.get("start_point"), raw.get("end_point"))
 
 
-def _worker(db_path, detections_dir, targets):
+def _worker(db_path, detections_dir, targets, suspect_below):
     try:
         os.nice(19)
     except OSError:
@@ -168,14 +219,16 @@ def _worker(db_path, detections_dir, targets):
             try:
                 res = _inspect_target(detections_root, target)
             except Exception as e:
-                res = {"status": "error", "coverage": None, "suspect": 0,
+                res = {"status": "error", "coverage": None,
                        "detail": f"{type(e).__name__}: {e}"[:200]}
+            # suspect 列は互換のため開始時のしきい値で保存する。表示の印は表示時に coverage から決める
+            suspect = 1 if res["coverage"] is not None and res["coverage"] < suspect_below else 0
             detection_store.save_inspection(
-                db_path, target["id"], res["status"], res["coverage"], res["suspect"], res["detail"], ALGO_VERSION
+                db_path, target["id"], res["status"], res["coverage"], suspect, res["detail"], ALGO_VERSION
             )
             with _lock:
                 _state["done"] += 1
-                _state["suspect"] += res["suspect"]
+                _state["suspect"] += suspect
                 if res["status"] in ("skipped", "error"):
                     _state[res["status"]] += 1
             # 処理にかかった時間と同じだけ休み、平均の CPU 使用を抑える

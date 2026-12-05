@@ -271,6 +271,21 @@ environment:
 5. 即時反映項目はリアルタイムで適用、再起動項目は自動で再起動
 6. `output/runtime_settings/<camera>.json` に永続化され、次回起動時も有効
 
+### 検査の判定しきい値（再ビルド不要）（v3.21.0）
+
+「検査」ボタンの自動判定（流星でないかも）のしきい値は、環境変数ではなく `/settings` の「自動判定（流星でないかも）」欄で設定します。カメラ設定の「適用」ボタンとは別に、欄内の「保存」で保存します。
+
+| 項目 | 値 |
+|---|---|
+| 設定値 | `suspect_below`（`seg_clean_coverage` がこれ未満の検出に印を付ける） |
+| 範囲 | 0〜1（画面の入力は 0.01 刻み） |
+| 既定値 | 0.5 |
+| 保存先 | `detections/runtime_settings/inspection.json`（コンテナ内は `/output/runtime_settings/inspection.json`。`{"suspect_below": 0.5}`）。ファイルが無い・壊れている・範囲外なら既定値 |
+| API | `GET /inspection/settings` / `POST /inspection/settings`（[API_REFERENCE.md](API_REFERENCE.md)） |
+| 反映 | 保存した時点で、検査済みの検出の印にも反映（再検査・再起動は不要） |
+
+値の決め方と、印が付く件数の確かめ方は [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) の「検出クリップの検査」を参照してください。
+
 ---
 
 ## SQLite 検出データベース（v3.6.0+）

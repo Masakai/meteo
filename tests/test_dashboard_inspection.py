@@ -108,23 +108,58 @@ class TestInspectClip:
         res = insp.inspect_clip("x.mp4", [START[0] * 2, START[1] * 2], [END[0] * 2, END[1] * 2])
         assert res["status"] == "ok"
         assert res["coverage"] >= 0.9
-        assert res["suspect"] == 0
+        assert "suspect" not in res
 
-    def test_noise_is_suspect(self, monkeypatch):
+    def test_noise_has_low_coverage(self, monkeypatch):
         rng = np.random.default_rng(1)
         frames = [np.clip(100 + rng.integers(-40, 41, (H, W)), 0, 255).astype(np.uint8) for _ in range(20)]
         monkeypatch.setattr(insp, "read_frames", lambda p: (frames, 25.0))
         res = insp.inspect_clip("x.mp4", [START[0] * 2, START[1] * 2], [END[0] * 2, END[1] * 2])
         assert res["status"] == "ok"
-        assert res["suspect"] == 1
+        assert res["coverage"] < insp.DEFAULT_SUSPECT_BELOW
 
-    @pytest.mark.parametrize("coverage, suspect", [(0.5, 0), (0.499, 1)])
-    def test_threshold_boundary(self, monkeypatch, coverage, suspect):
-        # 0.5 ちょうどは印を付けない（coverage < 0.5 のときだけ印）
-        monkeypatch.setattr(insp, "read_frames", lambda p: (_blank(), 25.0))
-        monkeypatch.setattr(insp, "segment_clean_coverage", lambda over, s, e: coverage)
-        res = insp.inspect_clip("x.mp4", [100, 120], [500, 120])
-        assert (res["status"], res["coverage"], res["suspect"]) == ("ok", coverage, suspect)
+
+class TestSuspectBelowSetting:
+    @pytest.mark.parametrize("value, expected", [(0, 0.0), (1, 1.0), (0.5, 0.5), (0.25, 0.25)])
+    def test_validate_accepts_0_to_1(self, value, expected):
+        assert insp.validate_suspect_below(value) == expected
+
+    @pytest.mark.parametrize("value", [True, False, "0.5", None, [0.5], float("nan"), float("inf"), -0.01, 1.01, 10 ** 400])
+    def test_validate_rejects(self, value):
+        with pytest.raises(ValueError):
+            insp.validate_suspect_below(value)
+
+    def test_load_default_when_missing(self, tmp_path):
+        assert insp.load_suspect_below(tmp_path) == 0.5
+
+    @pytest.mark.parametrize("content", ["{broken", "[0.3]", '"x"', '{"other": 1}', '{"suspect_below": 2}',
+                                         '{"suspect_below": "0.3"}', '{"suspect_below": NaN}',
+                                         '{"suspect_below": 1' + '0' * 400 + '}'])
+    def test_load_default_when_invalid(self, tmp_path, content):
+        (tmp_path / insp.SETTINGS_FILE).parent.mkdir()
+        (tmp_path / insp.SETTINGS_FILE).write_text(content, encoding="utf-8")
+        assert insp.load_suspect_below(tmp_path) == 0.5
+
+    def test_save_keeps_camera_settings(self, tmp_path):
+        # 既存の runtime_settings/（カメラ設定の置き場）があってもそのまま使い、他のファイルに触れない
+        (tmp_path / "runtime_settings").mkdir()
+        (tmp_path / "runtime_settings" / "camera1.json").write_text("{}", encoding="utf-8")
+        insp.save_suspect_below(tmp_path, 0.4)
+        assert sorted(p.name for p in (tmp_path / "runtime_settings").iterdir()) == ["camera1.json", "inspection.json"]
+        assert (tmp_path / "runtime_settings" / "camera1.json").read_text(encoding="utf-8") == "{}"
+
+    def test_save_then_load(self, tmp_path):
+        assert insp.save_suspect_below(tmp_path, 0.3) == 0.3
+        assert json.loads((tmp_path / insp.SETTINGS_FILE).read_text(encoding="utf-8")) == {"suspect_below": 0.3}
+        assert insp.load_suspect_below(tmp_path) == 0.3
+        assert [p.name for p in (tmp_path / "runtime_settings").iterdir()] == ["inspection.json"]
+
+    def test_save_invalid_keeps_previous(self, tmp_path):
+        insp.save_suspect_below(tmp_path, 0.3)
+        with pytest.raises(ValueError):
+            insp.save_suspect_below(tmp_path, 1.5)
+        assert insp.load_suspect_below(tmp_path) == 0.3
+        assert [p.name for p in (tmp_path / "runtime_settings").iterdir()] == ["inspection.json"]
 
 
 def test_read_frames_drops_duplicates(tmp_path):
@@ -224,6 +259,17 @@ class TestWorker:
                 status["skipped"], status["error"], status["pending"]) == (False, 3, 3, 1, 1, 0, 0)
         assert status["finished_at"]
         assert "in_detection_window" not in status
+
+    @pytest.mark.parametrize("coverage, suspect", [(0.3, 0), (0.299, 1)])
+    def test_saved_suspect_uses_current_threshold(self, env, monkeypatch, coverage, suspect):
+        # しきい値ちょうどは印を付けない（coverage < しきい値のときだけ印）
+        insp.save_suspect_below(env["dir"], 0.3)
+        _add_records(env, [{"id": "a", "timestamp": "2024-01-01T00:00:00", "clip_path": _make_clip(env, "a.mp4")}])
+        monkeypatch.setattr(insp, "inspect_clip",
+                            lambda *a: {"status": "ok", "coverage": coverage, "detail": ""})
+        _run(env)
+        assert _rows(env["db"])["a"][:3] == ("ok", coverage, suspect)
+        assert insp.get_status(env["db"])["suspect"] == suspect
 
     def test_exception_becomes_error_and_continues(self, env, monkeypatch):
         _add_records(env, [

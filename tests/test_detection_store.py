@@ -520,11 +520,34 @@ class TestInspections:
         detection_store.save_inspection(db, "a1", "ok", 0.1, 1, "", "v")
         assert detection_store.get_detection_by_id(db, "a1")["label"] == ""
 
-    def test_get_inspection_flags_returns_suspect_only(self, db):
+    def test_get_inspection_flags_uses_coverage_and_threshold(self, db):
+        # suspect 列ではなく coverage < しきい値 で決まる。NULL（判定不能・エラー）は含めない
         detection_store.save_inspection(db, "s", "ok", 0.1, 1, "", "v")
         detection_store.save_inspection(db, "n", "ok", 0.9, 0, "", "v")
+        detection_store.save_inspection(db, "m", "ok", 0.5, 0, "", "v")
         detection_store.save_inspection(db, "e", "error", None, 0, "x", "v")
-        assert detection_store.get_inspection_flags(db) == {"s"}
+        detection_store.save_inspection(db, "k", "skipped", None, 0, "no_points", "v")
+        assert detection_store.get_inspection_flags(db, 0.5) == {"s"}
+        assert detection_store.get_inspection_flags(db, 0.05) == set()
+        assert detection_store.get_inspection_flags(db, 0.6) == {"s", "m"}
+        assert detection_store.get_inspection_flags(db, 1.0) == {"s", "m", "n"}
+
+    def test_count_inspection_flags(self, db, tmp_path):
+        _sync_records(db, tmp_path, [
+            {"id": "a", "timestamp": "2024-01-01T00:00:00"},
+            {"id": "labeled", "timestamp": "2024-01-01T00:00:00", "label": "detected"},
+            {"id": "deleted", "timestamp": "2024-01-01T00:00:00"},
+            {"id": "high", "timestamp": "2024-01-01T00:00:00"},
+            {"id": "err", "timestamp": "2024-01-01T00:00:00"},
+        ])
+        detection_store.soft_delete(db, "deleted")
+        for det_id in ("a", "labeled", "deleted"):
+            detection_store.save_inspection(db, det_id, "ok", 0.2, 1, "", "v")
+        detection_store.save_inspection(db, "high", "ok", 0.8, 0, "", "v")
+        detection_store.save_inspection(db, "err", "error", None, 0, "x", "v")
+        assert detection_store.count_inspection_flags(db, 0.5) == {"unlabeled": 1, "all": 3}
+        assert detection_store.count_inspection_flags(db, 0.9) == {"unlabeled": 2, "all": 4}
+        assert detection_store.count_inspection_flags(db, 0.1) == {"unlabeled": 0, "all": 0}
 
     def test_results_survive_jsonl_resync(self, db, tmp_path):
         cam_dir = _sync_records(db, tmp_path, [
@@ -536,5 +559,5 @@ class TestInspections:
             f.write(json.dumps({"id": "a1", "timestamp": "2024-01-01T00:00:00"}) + "\n")
         detection_store.reset_sync_state(db, "cam1")
         detection_store.sync_camera_from_jsonl("cam1", cam_dir, db, _make_normalize_fn())
-        assert detection_store.get_inspection_flags(db) == {"a1"}
+        assert detection_store.get_inspection_flags(db, 0.5) == {"a1"}
         assert detection_store.get_detection_by_id(db, "a1") is not None

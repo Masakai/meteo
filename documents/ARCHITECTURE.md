@@ -388,7 +388,7 @@ JSONL はあくまで検出エンジン側の追記専用ログであり、`clip
 HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md) を参照してください。ここではアーキテクチャ上のポイントのみ記載します。
 
 - **カメラコンテナ側**: `/stream` (MJPEG)、`/stats`、`/recording/*`、`/update_mask` / `/confirm_mask_update` / `/discard_mask_update`、`/apply_settings`。実装は `http_handlers.py` の `MJPEGHandler` クラス。
-- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}`、`/inspection/start`、`/inspection/status` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
+- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}`、`/inspection/start`、`/inspection/status`、`/inspection/settings` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
 
 なお、ダッシュボードの検出 API（`/detections` / `/detection/{camera}/{id}` / `/detection_label`）は SQLite (`detection_store.py`) を介して動作し、論理削除と参照カウントベースのファイル削除を行います（「検出結果削除シーケンス」節参照）。
 
@@ -444,9 +444,10 @@ HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md
 - 「最近の検出」の「検査」ボタンが `POST /inspection/start` を呼ぶ。ダッシュボードのプロセス内に検査スレッド（`detection-inspection`、daemon）を1本起動する。ダッシュボードの他のスレッドは、Flask のリクエスト処理、検出一覧の監視（`start_detection_monitor`）、カメラ監視（`start_camera_monitor`）
 - 二重起動はモジュール変数と `Lock` で防ぐ（実行中は 409）
 - 検査スレッドは `os.nice(19)` を呼び、デコードを1スレッド（`CAP_PROP_N_THREADS=1`）に絞り、1件ごとに処理にかかった時間と同じだけ休む。nice はコンテナ（cgroup）をまたいでは効かないため、CPU の抑制は後の2つで行う
-- 検出の時間帯（`ENABLE_TIME_WINDOW=true` のとき `astro_utils.is_detection_active()`）は開始しない。実行中に時間帯に入ったら、処理中のクリップを終えたところで止まる
-- 判定は `scripts/analyze_track_features.py` の `seg_clean_coverage` の移植。線分上の点が光ったフレームで、線分を左右にずらした対照線4本の同じ位置がすべて暗かった点の割合を求め、0.5 未満なら印を付ける
+- 時間帯の制限はない（v3.20.1 で廃止）。検出の時間帯（夜間）でも開始でき、途中で止まらない
+- 判定は `scripts/analyze_track_features.py` の `seg_clean_coverage` の移植。線分上の点が光ったフレームで、線分を左右にずらした対照線4本の同じ位置がすべて暗かった点の割合（`coverage`）を求める
 - 結果は `detection_inspections` テーブルに保存し、`detections.label` には書かない。`GET /detections` は `auto_suspect` / `labeled` を返す
+- 印（`auto_suspect`）は表示時に `coverage < しきい値` で決める（`suspect` 列は使わない）。しきい値は設定画面から `POST /inspection/settings` で `DETECTIONS_DIR/runtime_settings/inspection.json` に保存し（既定 0.5）、`/detections` を組み立てるたびに読む。しきい値を変えると検査済みの検出にもすぐ反映され、再検査は要らない
 - 印付きの検出の削除は、新しい API を作らず、印付き一覧モードから既存の選択削除（`DELETE /detection/{camera}/{id}`）で行う
 
 ```mermaid

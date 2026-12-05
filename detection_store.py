@@ -374,8 +374,30 @@ def save_inspection(
     conn.commit()
 
 
-def get_inspection_flags(db_path: str) -> set:
-    """自動判定で「流星でないかも」の印が付いた検出 ID の集合を返す。"""
+def get_inspection_flags(db_path: str, suspect_below: float) -> set:
+    """coverage がしきい値未満の検出 ID の集合を返す（自動判定：流星でないかも）。
+
+    suspect 列は検査時のしきい値で決まるので使わない。coverage が NULL（判定不能・エラー）は含めない。
+    """
     conn = _get_conn(db_path)
-    rows = conn.execute("SELECT detection_id FROM detection_inspections WHERE suspect = 1").fetchall()
+    rows = conn.execute(
+        "SELECT detection_id FROM detection_inspections WHERE coverage < ?", (suspect_below,)
+    ).fetchall()
     return {row[0] for row in rows}
+
+
+def count_inspection_flags(db_path: str, suspect_below: float) -> dict:
+    """しきい値で印が付く件数を返す。unlabeled は未削除・未ラベル、all は検査結果すべて。"""
+    conn = _get_conn(db_path)
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(d.deleted = 0 AND COALESCE(d.label, '') = ''), 0)
+        FROM detection_inspections i
+        LEFT JOIN detections d ON d.id = i.detection_id
+        WHERE i.coverage < ?
+        """,
+        (suspect_below,),
+    ).fetchone()
+    return {"unlabeled": row[1], "all": row[0]}

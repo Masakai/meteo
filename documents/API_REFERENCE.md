@@ -27,6 +27,14 @@ Licensed under the MIT License
 
 ## バージョン履歴
 
+### v3.21.0 - 検査の判定しきい値を設定画面から変更
+
+- **新規エンドポイント**: `GET /inspection/settings`。検査の判定しきい値（`suspect_below`）、既定値、そのしきい値で印が付く件数を返す。
+- **新規エンドポイント**: `POST /inspection/settings`。しきい値を保存する（0〜1 の数値のみ。それ以外は 400）。
+- **変更**: `GET /detections` の `recent[].auto_suspect` は、保存済みの `coverage` と今のしきい値から表示時に決める（`coverage < しきい値`）。`detection_inspections.suspect` 列は使わない。しきい値を変えると、検査済みの検出にもすぐ反映される。
+- **変更**: `GET /detections_mtime` の `mtime` は、`detections.db` としきい値の保存ファイルの新しい方の更新時刻を返す。
+- **UI**: 設定画面に「自動判定（流星でないかも）」の欄（しきい値の入力・保存、現在値・既定値・印が付く件数の表示）を追加。
+
 ### v3.20.1 - 検査の時間帯制限を廃止
 
 - **変更**: `POST /inspection/start` は検出の時間帯でも開始する（409 `detection time window` を廃止）。実行中に検出の時間帯に入っても止まらない。
@@ -315,6 +323,8 @@ Licensed under the MIT License
 | `/detection_label` | POST | 検出にラベルを設定 |
 | `/inspection/start` | POST | 未ラベル検出の検査を開始 |
 | `/inspection/status` | GET | 検査の進捗を取得 |
+| `/inspection/settings` | GET | 検査の判定しきい値を取得 |
+| `/inspection/settings` | POST | 検査の判定しきい値を保存 |
 | `/changelog` | GET | CHANGELOG表示 |
 | `/stats` | GET | 夜別流星統計ページ（HTML） |
 | `/stats_data` | GET | 夜別流星統計データ取得（JSON） |
@@ -545,7 +555,7 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
 | `recent[].composite_original` | string | 元画像の比較明合成パス |
 | `recent[].alternate_clip_paths` | array | 同一イベントに紐づく追加クリップパス（例: `.mov` 併存時）。未登録時は空配列 |
 | `recent[].label` | string | 検出ラベル（v1.10.0+、未設定時は空文字） |
-| `recent[].auto_suspect` | boolean | 検査で「自動判定：流星でないかも」の印が付いた検出なら `true`（`detection_inspections.suspect = 1`）。手動録画は常に `false` |
+| `recent[].auto_suspect` | boolean | 検査で「自動判定：流星でないかも」の印が付いた検出なら `true`。保存済みの `detection_inspections.coverage` が今のしきい値（`GET /inspection/settings` の `suspect_below`）未満なら `true`。`coverage` が NULL（判定不能・エラー）と手動録画は常に `false`。v3.21.0 から `suspect` 列は使わない |
 | `recent[].labeled` | boolean | DB の生の `label` が空でなければ `true`。`label` 項目は未ラベルを `detected` に丸めて返すため、未ラベルかどうかはこちらで判定する。手動録画は常に `false` |
 | `recent[].source_type` | string | 手動録画エントリの場合 `"manual_recording"`、通常検出は空文字（v3.2.1+） |
 
@@ -576,7 +586,7 @@ fetch('/detections')
 
 ### GET /detections_mtime
 
-**説明**: `$DETECTIONS_DIR/detections.db` の更新時刻（UNIXエポック秒）を取得
+**説明**: `$DETECTIONS_DIR/detections.db` の更新時刻（UNIXエポック秒）を取得。v3.21.0 から、検査のしきい値の保存ファイル（`$DETECTIONS_DIR/runtime_settings/inspection.json`）の方が新しければその更新時刻を返す（しきい値の変更で印が変わるため、開いている一覧に取り直させる）
 
 **レスポンス**:
 - Content-Type: `application/json`
@@ -1396,7 +1406,7 @@ curl -X POST http://localhost:8080/inspection/start | jq
 | `running` | boolean | 検査スレッドが動いているか |
 | `total` | integer | 直近の検査で開始時に取った対象件数 |
 | `done` | integer | 直近の検査で処理済みの件数（判定不能・エラーを含む） |
-| `suspect` | integer | 直近の検査で印（流星でないかも）が付いた件数 |
+| `suspect` | integer | 直近の検査で印（流星でないかも）が付いた件数。v3.21.0 からは、その検査の開始時のしきい値で数えた件数（後でしきい値を変えても変わらない） |
 | `skipped` | integer | 判定不能の件数（座標なし・フレーム不足・線分が短い・クリップなし・不正なパス） |
 | `error` | integer | 例外で検査できなかった件数 |
 | `started_at` / `finished_at` | string \| null | 直近の検査の開始・終了時刻（ローカル時刻、秒まで） |
@@ -1408,6 +1418,60 @@ curl -X POST http://localhost:8080/inspection/start | jq
 **使用例**:
 ```bash
 curl -s http://localhost:8080/inspection/status | jq
+```
+
+---
+
+### GET /inspection/settings
+
+**説明**: 検査の判定しきい値を返す（v3.21.0 から）。`Cache-Control: no-store` 付き。しきい値は `DETECTIONS_DIR/runtime_settings/inspection.json` に保存され、ファイルが無い・壊れている・範囲外のときは既定値 0.5 を返す。
+
+**レスポンスボディ**:
+```json
+{
+  "success": true,
+  "suspect_below": 0.5,
+  "default_suspect_below": 0.5,
+  "suspect_count": {"unlabeled": 12, "all": 40}
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `suspect_below` | number | 今のしきい値。`coverage` がこれ未満の検出に印を付ける |
+| `default_suspect_below` | number | 既定値（0.5） |
+| `suspect_count.unlabeled` | integer | このしきい値で印が付く、未削除・未ラベルの検出の件数（一覧の「流星でないかも（未ラベル） N 件」と同じ条件） |
+| `suspect_count.all` | integer | このしきい値で印が付く検査結果の件数（削除済み・ラベル付きを含む） |
+
+**使用例**:
+```bash
+curl -s http://localhost:8080/inspection/settings | jq
+```
+
+---
+
+### POST /inspection/settings
+
+**説明**: 検査の判定しきい値を保存する（v3.21.0 から）。一時ファイルに書いてから置き換える。保存後の一覧（`GET /detections`）の `auto_suspect` は新しいしきい値で決まる。再検査は不要。
+
+- リクエストボディは JSON の `{"suspect_below": 数値}` だけを読む。パスやファイル名は受け取らない（保存先は固定）。
+- `suspect_below` は 0 以上 1 以下の数値だけを受け付ける。文字列（`"0.5"` など）・真偽値・`null`・`NaN`・`Infinity`・範囲外の値は 400。
+
+**リクエスト**:
+```json
+{"suspect_below": 0.45}
+```
+
+**レスポンス**:
+
+| 状況 | Status | ボディ |
+|---|---|---|
+| 保存した | 200 | `GET /inspection/settings` と同じ形（保存した値で返す） |
+| 値が不正・キーが無い・JSON でない | 400 | `{"success": false, "error": "suspect_below must be between 0 and 1"}` など |
+
+**使用例**:
+```bash
+curl -s -X POST -H 'Content-Type: application/json' -d '{"suspect_below": 0.45}' http://localhost:8080/inspection/settings | jq
 ```
 
 ---

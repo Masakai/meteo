@@ -2,6 +2,7 @@ import dashboard_routes as dr
 import detection_store
 import io
 import json
+import os
 import pytest
 
 
@@ -820,3 +821,90 @@ def test_handle_inspection_status(monkeypatch, sqlite_db):
                 "started_at", "finished_at", "failed"):
         assert key in body
     assert body["pending"] == 0
+
+
+def _setup_inspected_detections(tmp_path, sqlite_db, coverages):
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    raws = [{"timestamp": f"2026-02-07T2{i}:00:00", "confidence": 0.9} for i in range(len(coverages))]
+    (cam_dir / "detections.jsonl").write_text("".join(json.dumps(r) + "\n" for r in raws), encoding="utf-8")
+    detection_store.sync_camera_from_jsonl("camera1", cam_dir, sqlite_db, dr._normalize_detection_record)
+    ids = [dr._normalize_detection_record("camera1", cam_dir, r)["id"] for r in raws]
+    for det_id, (coverage, suspect) in zip(ids, coverages):
+        status = "ok" if coverage is not None else "error"
+        detection_store.save_inspection(sqlite_db, det_id, status, coverage, suspect, "", "seg_clean_v1")
+    return ids
+
+
+def _auto_suspect(ids):
+    handler = _DummyHandler("/detections")
+    dr.handle_detections(handler)
+    recent = {d["id"]: d for d in json.loads(handler.wfile.getvalue().decode("utf-8"))["recent"]}
+    return [recent[i]["auto_suspect"] for i in ids]
+
+
+def test_handle_detections_auto_suspect_follows_threshold(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    # suspect 列は検査時の値。表示は coverage と今のしきい値で決まる
+    ids = _setup_inspected_detections(tmp_path, sqlite_db, [(0.45, 1), (0.6, 0), (None, 0)])
+    assert _auto_suspect(ids) == [True, False, False]
+    dr.dashboard_inspection.save_suspect_below(str(tmp_path), 0.4)
+    assert _auto_suspect(ids) == [False, False, False]
+    dr.dashboard_inspection.save_suspect_below(str(tmp_path), 0.7)
+    assert _auto_suspect(ids) == [True, True, False]
+
+
+def test_handle_inspection_settings_get_default(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    _setup_inspected_detections(tmp_path, sqlite_db, [(0.45, 1), (0.6, 0)])
+    handler = _DummyHandler("/inspection/settings")
+    assert dr.handle_inspection_settings_get(handler) is True
+    assert handler.status == 200
+    assert "no-store" in handler.sent_headers["Cache-Control"]
+    assert json.loads(handler.wfile.getvalue()) == {
+        "success": True, "suspect_below": 0.5, "default_suspect_below": 0.5,
+        "suspect_count": {"unlabeled": 1, "all": 1},
+    }
+
+
+def test_handle_inspection_settings_post_saves(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    _setup_inspected_detections(tmp_path, sqlite_db, [(0.45, 1), (0.6, 0)])
+    handler = _DummyHandler("/inspection/settings", body=b'{"suspect_below": 0.65}')
+    assert dr.handle_inspection_settings_post(handler) is True
+    assert handler.status == 200
+    body = json.loads(handler.wfile.getvalue())
+    assert body["suspect_below"] == 0.65
+    assert body["suspect_count"] == {"unlabeled": 2, "all": 2}
+    saved = json.loads((tmp_path / "runtime_settings" / "inspection.json").read_text(encoding="utf-8"))
+    assert saved == {"suspect_below": 0.65}
+
+
+@pytest.mark.parametrize("body", [
+    b'{"suspect_below": 1.5}', b'{"suspect_below": -0.1}', b'{"suspect_below": "0.3"}',
+    b'{"suspect_below": true}', b'{"suspect_below": null}', b'{"suspect_below": NaN}',
+    b'{"suspect_below": Infinity}', b'{}', b'[0.3]', b'0.3', b'not json', b'', b'\xff',
+    b'{"suspect_below": 1' + b'0' * 400 + b'}',
+])
+def test_handle_inspection_settings_post_rejects(monkeypatch, tmp_path, sqlite_db, body):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    dr.dashboard_inspection.save_suspect_below(str(tmp_path), 0.3)
+    handler = _DummyHandler("/inspection/settings", body=body)
+    assert dr.handle_inspection_settings_post(handler) is True
+    assert handler.status == 400
+    assert json.loads(handler.wfile.getvalue())["success"] is False
+    assert dr.dashboard_inspection.load_suspect_below(str(tmp_path)) == 0.3
+
+
+def test_handle_detections_mtime_follows_settings_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    db = tmp_path / "detections.db"
+    db.write_bytes(b"")
+    os.utime(db, (1000, 1000))
+    settings_file = tmp_path / dr.dashboard_inspection.SETTINGS_FILE
+    settings_file.parent.mkdir()
+    settings_file.write_text('{"suspect_below": 0.4}', encoding="utf-8")
+    os.utime(settings_file, (2000, 2000))
+    handler = _DummyHandler("/detections_mtime")
+    dr.handle_detections_mtime(handler)
+    assert json.loads(handler.wfile.getvalue())["mtime"] == 2000

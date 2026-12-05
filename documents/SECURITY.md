@@ -422,6 +422,7 @@ sudo systemctl enable certbot.timer
 - **`manual_recordings` ディレクトリ要件**: 手動録画パスには `manual_recordings` パート含有を必須チェックしています。
 - **`Path.resolve()` による境界確認**: 解決後の絶対パスが `DETECTIONS_DIR` 配下に収まっていることを確認し、`..` 等を含む上位ディレクトリへのアクセスを拒否しています。
 - **検出クリップの検査**: `POST /inspection/start` と `GET /inspection/status` はパスやファイル名を受け取りません（リクエストボディも読みません）。検査スレッドは DB の `clip_path` を `DETECTIONS_DIR` からの相対パスとして `Path.resolve()` し、`DETECTIONS_DIR` 配下でなければ開かずに `skipped` / `bad_path` として記録します。
+- **検査の判定しきい値**: `GET` / `POST /inspection/settings` はパスやファイル名を受け取りません。保存先は `DETECTIONS_DIR/runtime_settings/inspection.json` に固定です。`POST` は JSON の `suspect_below` だけを読み、0〜1 の有限の数値以外（文字列・真偽値・`null`・`NaN`・`Infinity`・範囲外）は 400 で拒否します。
 - **URLエンコード統一**: `dashboard.py` の各ルートでは `urllib.parse.quote` により `subpath` をエンコードしてから内部ハンドラへ渡し、デコード前の `..` 混入を防いでいます。
 - **録画系 API のアクセス制御**: v3.2.0 で追加された録画予約 (`POST /camera_recording_schedule/<index>`) および録画停止 (`POST /camera_recording_stop/<index>`) 、v3.2.1 で追加された手動録画削除 (`DELETE /manual_recording/`) はダッシュボード経由でのみ使用可能です。これらのエンドポイントを外部に直接公開しないよう、リバースプロキシやファイアウォールで制御してください。
 - **MASK_BUILD_DIR 経由のホスト書き込み（v3.10.0+）**: カメラコンテナの `/confirm_mask_update` は、ダッシュボードの「マスク更新」確定時に `MASK_BUILD_DIR`（ホストの `./masks/` のコンテナマウントパス）にもマスク PNG を書き込みます。`http_handlers._write_mask_to_build_dir()` は以下の多層防御を実装しています。

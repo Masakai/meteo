@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0] - 2026-12-05
+### Added
+- 検査の判定しきい値（「流星でないかも」の印を付ける seg_clean_coverage の上限、既定 0.5）を設定画面から変更できるようにした。`GET` / `POST /inspection/settings` を追加。値は 0〜1 のみ受け付け、それ以外は 400。保存先は `detections/runtime_settings/inspection.json`（無い・壊れているときは 0.5）。設計とレビューは `documents/specs/2026-12-05-inspection-threshold-setting.md`、`documents/reviews/2026-12-05-inspection-threshold-setting.md`。
+
+### Changed
+- 印（`auto_suspect`）は、保存済みの `coverage` と今のしきい値から表示時に決めるようにした。しきい値を変えると検査済みの検出にもすぐ反映される（再検査不要）。`detection_inspections.suspect` 列は互換のため残すが、一覧の印には使わない。
+- `/detections_mtime` は、しきい値の保存ファイルの方が新しければその更新時刻を返す。
+- 検出コアは変更していない。ダッシュボードの再ビルドだけで反映できる。移行スクリプトは `runtime_settings` を運ばないため、移行するとしきい値は 0.5 に戻る。
+
 ## [3.20.1] - 2026-12-04
 ### Changed
 - 「検査」ボタンの時間帯制限を廃止した。検出の時間帯（夜間）でも検査を開始でき、途中で時間帯に入っても止まらない。`POST /inspection/start` の 409 `detection time window` を廃止し、`GET /inspection/status` から `stopped_by_window`・`in_detection_window` を削除した。夜間に実行したときの検出への影響（フレーム落ち）は未計測。

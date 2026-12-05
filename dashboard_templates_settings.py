@@ -482,6 +482,25 @@ def render_settings_html(cameras, version):
         </div>
 
         <div class="status" id="status">準備完了</div>
+
+        <div class="panel" id="inspection_panel">
+            <h2>自動判定（流星でないかも）</h2>
+            <p class="help-note">「検査」で求めた値（seg_clean_coverage）がこのしきい値未満の検出に「自動判定：流星でないかも」の印を付けます。変更は検査済みの検出にもすぐ反映されます（再検査は不要）。上のカメラ設定とは別に、この欄の「保存」で保存します。</p>
+            <div class="grid">
+                <div>
+                    <label for="inspection_suspect_below">しきい値（0〜1、既定値 <span id="inspection_default">-</span>）</label>
+                    <input id="inspection_suspect_below" type="number" min="0" max="1" step="0.01">
+                </div>
+                <div>
+                    <label>現在値</label>
+                    <div id="inspection_current">-</div>
+                </div>
+            </div>
+            <div class="toolbar" style="margin:12px 0 0;">
+                <button class="btn" id="inspection_save_btn" type="button" onclick="saveInspectionSettings()">保存</button>
+            </div>
+            <div class="status" id="inspection_status">読み込み中...</div>
+        </div>
     </div>
     <script>
         let processMinDim = 0;  // カメラの処理解像度 min(幅, 高さ)。exclude_edge_ratio の px 変換に使用
@@ -760,8 +779,61 @@ def render_settings_html(cameras, version):
             el.addEventListener('change', () => updateFieldDiffState(name));
         }});
 
+        function setInspectionStatus(message) {{
+            document.getElementById('inspection_status').textContent = message;
+        }}
+
+        function showInspectionSettings(data) {{
+            const count = data.suspect_count || {{}};
+            document.getElementById('inspection_suspect_below').value = data.suspect_below;
+            document.getElementById('inspection_default').textContent = data.default_suspect_below;
+            document.getElementById('inspection_current').textContent =
+                data.suspect_below + '（印が付く件数: 未削除・未ラベル ' + count.unlabeled + ' 件 / 検査結果全体 ' + count.all + ' 件）';
+        }}
+
+        async function loadInspectionSettings() {{
+            try {{
+                const res = await fetch('/inspection/settings', {{ cache: 'no-store' }});
+                const data = await res.json();
+                if (!res.ok || data.success === false) {{
+                    throw new Error(extractApiError(data, 'しきい値の取得に失敗しました'));
+                }}
+                showInspectionSettings(data);
+                setInspectionStatus('現在値を読み込みました');
+            }} catch (e) {{
+                setInspectionStatus('取得失敗: ' + e);
+            }}
+        }}
+
+        async function saveInspectionSettings() {{
+            // 空欄は Number('') が 0 になり印が全部消えるので、送る前に弾く
+            const raw = document.getElementById('inspection_suspect_below').value.trim();
+            const value = Number(raw);
+            if (raw === '' || !Number.isFinite(value) || value < 0 || value > 1) {{
+                setInspectionStatus('0〜1 の数値を入力してください');
+                return;
+            }}
+            setInspectionStatus('保存中...');
+            try {{
+                const res = await fetch('/inspection/settings', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ suspect_below: value }}),
+                }});
+                const data = await res.json();
+                if (!res.ok || data.success === false) {{
+                    throw new Error(extractApiError(data, 'しきい値の保存に失敗しました'));
+                }}
+                showInspectionSettings(data);
+                setInspectionStatus('保存しました。検出一覧の印と件数に反映されます');
+            }} catch (e) {{
+                setInspectionStatus('保存失敗: ' + e);
+            }}
+        }}
+
         onTargetChange();
         loadCurrent();
+        loadInspectionSettings();
     </script>
     </div>
     </main>

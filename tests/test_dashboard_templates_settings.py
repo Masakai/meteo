@@ -90,3 +90,16 @@ def test_render_settings_html_uses_svg_when_exists(tmp_path, monkeypatch):
     expected_b64 = base64.b64encode(svg_content).decode("ascii")
     assert f"data:image/svg+xml;base64,{expected_b64}" in html
     assert '<img src=' in html
+
+
+def test_render_settings_html_has_inspection_threshold_panel():
+    """自動判定のしきい値欄があり、カメラ設定のペイロード（fields）には含まれないこと"""
+    from dashboard_templates_settings import render_settings_html
+
+    html = render_settings_html(cameras=[], version="1.0.0")
+    assert "自動判定（流星でないかも）" in html
+    assert '<input id="inspection_suspect_below" type="number" min="0" max="1" step="0.01">' in html
+    assert "fetch('/inspection/settings'" in html
+    assert "saveInspectionSettings()" in html
+    fields_block = html.split("const fields = [", 1)[1].split("];", 1)[0]
+    assert "inspection" not in fields_block

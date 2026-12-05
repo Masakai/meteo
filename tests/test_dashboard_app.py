@@ -300,3 +300,36 @@ def test_inspection_routes_are_registered(monkeypatch):
     assert client.get("/inspection/status").status_code == 200
     assert client.get("/inspection/start").status_code == 405
     assert calls == [("start", "/inspection/start"), ("status", "/inspection/status")]
+
+
+def test_inspection_settings_post_changes_detections_badge(monkeypatch, tmp_path):
+    """ハンドラを差し替えずに、しきい値の保存が /detections の auto_suspect に反映されること。"""
+    import json
+
+    import detection_store
+
+    monkeypatch.setattr(dashboard, "_started", True)
+    monkeypatch.setattr(dashboard.routes, "DETECTIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(dashboard.routes, "_detection_cache", {"detections_dir": "", "total": 0, "recent": []})
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir()
+    raw = {"timestamp": "2026-02-07T22:00:00", "confidence": 0.9}
+    (cam_dir / "detections.jsonl").write_text(json.dumps(raw) + "\n", encoding="utf-8")
+    db = str(tmp_path / "detections.db")
+    detection_store.init_db(db)
+    detection_store.sync_camera_from_jsonl("camera1", cam_dir, db, dashboard.routes._normalize_detection_record)
+    det_id = dashboard.routes._normalize_detection_record("camera1", cam_dir, raw)["id"]
+    detection_store.save_inspection(db, det_id, "ok", 0.45, 1, "", "seg_clean_v1")
+    client = dashboard.create_app().test_client()
+
+    def badge():
+        return {d["id"]: d["auto_suspect"] for d in client.get("/detections").get_json()["recent"]}[det_id]
+
+    assert client.get("/inspection/settings").get_json()["suspect_below"] == 0.5
+    assert badge() is True
+    response = client.post("/inspection/settings", json={"suspect_below": 0.4})
+    assert response.status_code == 200
+    assert response.get_json()["suspect_below"] == 0.4
+    assert badge() is False
+    assert client.post("/inspection/settings", json={"suspect_below": 2}).status_code == 400
+    assert client.get("/inspection/settings").get_json()["suspect_below"] == 0.4

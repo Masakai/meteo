@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS detection_inspections (
 | `detection_id` | `detections.id`。外部キーは付けない（`detections` は論理削除だけで行が消えないため対応は切れない） |
 | `status` | `ok`（判定できた）/ `skipped`（判定不能）/ `error`（例外） |
 | `coverage` | `seg_clean_coverage`（0〜1、小数第3位）。`ok` 以外は NULL |
-| `suspect` | 1 = 自動判定：流星でないかも（`coverage < 0.5`）。`ok` 以外は 0 |
+| `suspect` | 検査した時点のしきい値での判定（1 = `coverage < しきい値`）。`ok` 以外は 0。互換のため残している列で、v3.21.0 から一覧の印（`auto_suspect`）には使わない。印は表示時に `coverage` と今のしきい値から決める |
 | `detail` | 判定不能・エラーの理由。`no_points`（始点・終点なし）/ `too_few_frames`（重複を除いたフレームが5枚未満、または fps が 0）/ `short_segment`（線分が半解像度で3px未満）/ `clip_missing`（クリップなし）/ `bad_path`（`DETECTIONS_DIR` の外を指すパス）/ 例外の型とメッセージ（先頭200文字） |
 | `algo_version` | 判定アルゴリズムの版。現在は `seg_clean_v1` |
 | `inspected_at` | 検査日時（ISO 8601、ローカル時刻、秒まで） |
@@ -236,9 +236,13 @@ JSONL の sync state を 0 にリセットする。`sync_camera_from_jsonl` が�
 
 検査結果を `INSERT OR IGNORE` で保存する。`inspected_at` は関数内で現在時刻を入れる。既存の結果は上書きしない。
 
-### get_inspection_flags(db_path) -> set[str]
+### get_inspection_flags(db_path, suspect_below) -> set[str]
 
-`suspect = 1` の `detection_id` の集合を返す。`GET /detections` の `auto_suspect` に使う。
+`coverage < suspect_below` の `detection_id` の集合を返す。`coverage` が NULL（判定不能・エラー）の行は含めない。`suspect` 列は見ない。`GET /detections` の `auto_suspect` に使う。`suspect_below` は `dashboard_inspection.load_suspect_below()` が `DETECTIONS_DIR/runtime_settings/inspection.json` から読む（無いときは 0.5）。
+
+### count_inspection_flags(db_path, suspect_below) -> dict
+
+`coverage < suspect_below` の検査結果の件数を `{"unlabeled": 未削除・未ラベルの件数, "all": 全件数}` で返す。`all` は削除済み・ラベル付きの検出も含む。`GET /inspection/settings` の `suspect_count` に使う。
 
 ---
 
