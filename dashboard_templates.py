@@ -3473,6 +3473,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 }}
                 setDetectionLabelSelection(groupEl, normalized);
                 updateBulkDeleteButton(camera);
+                const itemEl = groupEl.closest('.detection-item');
+                const badgeEl = itemEl ? itemEl.querySelector('.auto-suspect-badge') : null;
+                if (badgeEl) badgeEl.style.display = normalized === 'detected' ? 'none' : '';
                 lastDetectionsKey = '';
                 const rec = detectionRecords.find((r) => r.camera === camera && r.id === id);
                 if (rec) {{
@@ -3728,9 +3731,11 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     ? `<img class="detection-thumb" src="/image/${{encodeURI(d.image)}}" alt="${{cameraLabel}}" loading="lazy" onclick="showImage('${{d.image}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">`
                     : '';
                 const normalizedLabel = d.label === 'post_detected' ? 'post_detected' : 'detected';
-                // 印付き一覧モードでは未ラベルをどちらも未選択で出し、「流星」を押して記録できるようにする
-                const radioLabel = suspectMode && !d.labeled ? '' : normalizedLabel;
-                const suspectBadge = d.auto_suspect ? '<div class="auto-suspect-badge">自動判定：流星でないかも</div>' : '';
+                // 印付きの未ラベルはどちらも未選択で出し、「流星」を押して記録できるようにする（通常表示でも同じ）
+                const radioLabel = d.auto_suspect && !d.labeled ? '' : normalizedLabel;
+                // 人が「流星」にした検出はバッジを出さない（「それ以外」・未ラベルは出す）
+                const suspectBadgeHidden = d.labeled && normalizedLabel === 'detected';
+                const suspectBadge = d.auto_suspect ? `<div class="auto-suspect-badge"${{suspectBadgeHidden ? ' style="display:none"' : ''}}>自動判定：流星でないかも</div>` : '';
                 const radioName = `label-${{cameraKey}}-${{d.id || d.time}}-${{idx}}`.replace(/[^a-zA-Z0-9_-]/g, '_');
                 const videoAction = d.mp4
                     ? `<span class="detection-link" onclick="showVideo('${{d.mp4}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">${{isManualRecording ? 'プレビュー' : 'VIDEO'}}</span>`

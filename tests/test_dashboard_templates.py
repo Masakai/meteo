@@ -194,7 +194,11 @@ def test_render_dashboard_includes_inspection_ui():
     assert "selectedDetectionIds.clear()" in exit_
     assert "selectedDetectionIds.delete(`${camera}::${id}`)" in html
     assert "d.auto_suspect && !d.labeled" in html
-    assert "suspectMode && !d.labeled ? '' : normalizedLabel" in html
+    assert "d.auto_suspect && !d.labeled ? '' : normalizedLabel" in html
+    # 人が「流星」にした検出はバッジを隠す（描画時とラベル更新時）
+    assert "const suspectBadgeHidden = d.labeled && normalizedLabel === 'detected';" in html
+    update = html.split("function updateDetectionLabel(", 1)[1].split("function renderSelectedDetections()", 1)[0]
+    assert "badgeEl.style.display = normalized === 'detected' ? 'none' : '';" in update
     # 検査結果だけが変わった再取得でも一覧を描き直す（外すと完了後にバッジが出ない）
     assert "|${d.auto_suspect ? 1 : 0}|${d.labeled ? 1 : 0}`" in html
     render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]

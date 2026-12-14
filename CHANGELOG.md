@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.1] - 2026-12-14
+
+### Changed
+- 「自動判定：流星でないかも」の印が付いた検出を「流星」にすると、バッジを消すようにした（検査結果は残す）。印付きで未ラベルの検出は、通常の日付表示でもラジオボタンを未選択で出し、「流星」を押せるようにした（これまでは「流星」が選択済みに見えて押せなかった）。
+
 ## [3.21.0] - 2026-12-05
 ### Added
 - 検査の判定しきい値（「流星でないかも」の印を付ける seg_clean_coverage の上限、既定 0.5）を設定画面から変更できるようにした。`GET` / `POST /inspection/settings` を追加。値は 0〜1 のみ受け付け、それ以外は 400。保存先は `detections/runtime_settings/inspection.json`（無い・壊れているときは 0.5）。設計とレビューは `documents/specs/2026-12-05-inspection-threshold-setting.md`、`documents/reviews/2026-12-05-inspection-threshold-setting.md`。
