@@ -585,12 +585,12 @@ class TestAiJudgements:
         detection_store.soft_delete(db, "deleted")
         detection_store.save_ai_judgement(db, _ai_row("done"))
         rows = detection_store.list_ai_unjudged(db, 50)
-        # ラベル付きは含める。削除済み・判定済みは除く
-        assert [r["id"] for r in rows] == ["new", "meteor", "old"]
-        assert rows[2]["composite_original_path"] == "cam1/old.jpg"
+        # ラベル付き・削除済み・判定済みは除く
+        assert [r["id"] for r in rows] == ["new", "old"]
+        assert rows[1]["composite_original_path"] == "cam1/old.jpg"
         assert set(rows[0]) == {"id", "camera", "composite_original_path", "raw_json"}
-        assert [r["id"] for r in detection_store.list_ai_unjudged(db, 2)] == ["new", "meteor"]
-        assert detection_store.count_ai_unjudged(db) == 3
+        assert [r["id"] for r in detection_store.list_ai_unjudged(db, 1)] == ["new"]
+        assert detection_store.count_ai_unjudged(db) == 2
 
     def test_second_save_is_ignored(self, db):
         detection_store.save_ai_judgement(db, _ai_row("a", cost=0.001))

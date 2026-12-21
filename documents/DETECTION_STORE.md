@@ -290,7 +290,7 @@ JSONL の sync state を 0 にリセットする。`sync_camera_from_jsonl` が�
 
 ### list_ai_unjudged(db_path, limit) -> list[dict]
 
-未削除（`deleted = 0`）で `detection_ai_judgements` に行が無い検出を、新しい順に `limit` 件返す。ラベル付きの検出も含む（検査の `list_uninspected` とは条件が違う）。各要素は `id` / `camera` / `composite_original_path` / `raw_json`。AI判定の開始時に1回呼ぶ。
+未削除（`deleted = 0`）・未ラベル（`label` が空または NULL）で `detection_ai_judgements` に行が無い検出を、新しい順に `limit` 件返す（v3.22.1 から。v3.22.0 ではラベル付きも含めていた）。各要素は `id` / `camera` / `composite_original_path` / `raw_json`。AI判定の開始時に1回呼ぶ。
 
 ### count_ai_unjudged(db_path) -> int
 

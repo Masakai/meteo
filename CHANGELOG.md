@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.1] - 2026-12-21
+
+### Fixed
+- AI判定の対象から、人のラベル（流星・流星でない）が付いた検出を外した。v3.22.0 ではラベル付きも対象にしていたため、人が確認済みの古い検出が「未判定」として残り、一括判定ボタンを押すたびに費用がかかっていた。`detection_store.py` の `_AI_UNJUDGED_WHERE` に未ラベル条件を加えた。`/ai_judge/status` の `pending` と `/ai_judge/start` の対象件数が減る。検出コアは変更していない。
+
 ## [3.22.0] - 2026-12-21
 
 ### Added

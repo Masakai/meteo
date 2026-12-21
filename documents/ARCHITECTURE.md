@@ -480,7 +480,7 @@ sequenceDiagram
 ### 10. AI判定（Claude Haiku 5.5）（v3.22.0+）
 - 「最近の検出」の「AI判定」ボタンが `POST /ai_judge/start` を呼ぶ。検査と同じ形で、ダッシュボードのプロセス内に AI判定スレッド（`detection-ai-judge`、daemon）を1本起動する。二重起動はモジュール変数と `Lock` で防ぐ（実行中は 409）。`dashboard_inspection.py` とは共通化していない
 - 有効かどうかは `dashboard_ai_judge.is_active()`（トグルがオン かつ APIキー設定済み）の1か所で決める。開始 API（無効なら 403）、`/ai_judge/status` の `active`、`/detections` の `ai_judge` の出し分けはすべてこの値を使う。既定はオフ。スレッドは1件ごとに `is_active()` を読み直し、途中でオフにされた・キーを削除された場合は処理中の1件を保存してから止まる
-- 対象は未削除で AI判定がまだの検出。人がラベルを付けた検出も含める（検査の条件とは別）。新しい順に1回 `max_per_run` 件（既定 50、最大 500）まで
+- 対象は未削除・未ラベルで AI判定がまだの検出（v3.22.1 から。v3.22.0 はラベル付きも含めていた）。新しい順に1回 `max_per_run` 件（既定 50、最大 500）まで
 - 呼び出しは `anthropic` SDK の `client.messages.create()`（モデル `claude-haiku-5-5`、`output_config` に `"effort": "low"` と `anthropic.transform_schema(AiJudgement)` の JSON スキーマ、`max_tokens=4000`）。usage を先に記録し、`stop_reason` を確かめてから本文の text を Pydantic の `AiJudgement.model_validate_json` で検証する（`messages.parse()` は検証が先で、型に合わない応答では usage を取れないため使わない）。画像は `composite_original_path`（マーカーなしの比較明合成）を縮小せず base64 で送り、検出の始点・終点の座標を文章で添える。クライアントは実行ごとに1つ作り、タイムアウトは60秒。リトライは SDK の既定（2回）に任せる
 - 結果は `detection_ai_judgements` に1件1行で保存し（`INSERT OR IGNORE`）、更新も削除もしない。`detections.label` には書かない。ドル額は保存時に `usage` のトークン数と単価（入力が 100K トークン以下なら 入力 $0.10 / 出力 $0.50 per 1M、超えると $0.50 / $2.50）で確定して `cost_usd` に入れる。累計・実行ごと・1件ごとの費用は、このテーブルの SUM / GROUP BY で出す。円は表示時に円換算レートを掛ける
 - 失敗の扱い: 拒否（`refusal`）・打ち切り（`max_tokens`）・応答が型に合わない・400 / 413 などその件の問題は行を書いて次へ進む。キーの誤り（401）・権限（403）・レート制限（429）・それ以外の 4xx（402 クレジット不足、404 モデルを使えない など）・サーバーエラー（5xx・529）・接続失敗は、行を書かずに実行ごと止め、次回に回す

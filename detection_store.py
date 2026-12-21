@@ -419,16 +419,16 @@ def count_inspection_flags(db_path: str, suspect_below: float) -> dict:
     return {"unlabeled": row[1], "all": row[0]}
 
 
-# AI判定はラベル付きの検出も対象にする（人のラベルと比べて精度を確かめるため）。検査の条件とは別に書く
+# AI判定は未ラベルの検出だけを対象にする（人が確認済みの検出に費用をかけない）。検査の条件とは別に書く
 _AI_UNJUDGED_WHERE = """
     FROM detections d
     LEFT JOIN detection_ai_judgements j ON j.detection_id = d.id
-    WHERE d.deleted = 0 AND j.detection_id IS NULL
+    WHERE d.deleted = 0 AND COALESCE(d.label, '') = '' AND j.detection_id IS NULL
 """
 
 
 def list_ai_unjudged(db_path: str, limit: int) -> list:
-    """未削除でAI判定の無い検出を新しい順に limit 件返す。"""
+    """未削除・未ラベルでAI判定の無い検出を新しい順に limit 件返す。"""
     conn = _get_conn(db_path)
     rows = conn.execute(
         "SELECT d.id, d.camera, d.composite_original_path, d.raw_json" + _AI_UNJUDGED_WHERE

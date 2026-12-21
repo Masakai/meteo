@@ -333,8 +333,11 @@ class TestWorker:
         assert set(_rows(env["db"])) == {"new", "mid"}
         assert _status(env)["pending"] == 1
 
-    def test_labeled_included_deleted_and_judged_excluded(self, env, monkeypatch):
-        _add_records(env, [_record(env, "lab", 1, label="detected"), _record(env, "del", 2), _record(env, "done", 3)])
+    def test_labeled_deleted_and_judged_excluded(self, env, monkeypatch):
+        _add_records(env, [
+            _record(env, "lab", 1, label="detected"), _record(env, "del", 2), _record(env, "done", 3),
+            _record(env, "new", 4),
+        ])
         detection_store.soft_delete(env["db"], "del")
         detection_store.save_ai_judgement(env["db"], {
             **aj._result("ok", label="meteor", confidence=0.9), "detection_id": "done", "run_id": "r0",
@@ -342,7 +345,7 @@ class TestWorker:
         })
         monkeypatch.setattr(aj, "_call_claude", lambda *a: _response(parsed=_parsed()))
         assert _run(env)[2] == 1
-        assert set(_rows(env["db"])) == {"lab", "done"}
+        assert set(_rows(env["db"])) == {"new", "done"}
 
     def test_disabled_cannot_start(self, env, monkeypatch):
         _add_records(env, [_record(env, "a", 1)])

@@ -29,7 +29,7 @@ Licensed under the MIT License
 
 ### v3.22.0 - 検出画像の AI判定（Claude Haiku 5.5）
 
-- **新規エンドポイント**: `POST /ai_judge/start`。未削除で AI判定がまだの検出（ラベル付きを含む）の比較明合成画像を、ダッシュボード内のバックグラウンドスレッドで1件ずつ Claude Haiku 5.5 に判定させる。無効（トグルがオフ、またはAPIキー未設定）なら 403。
+- **新規エンドポイント**: `POST /ai_judge/start`。未削除で AI判定がまだの検出（v3.22.1 からは未ラベルのみ）の比較明合成画像を、ダッシュボード内のバックグラウンドスレッドで1件ずつ Claude Haiku 5.5 に判定させる。無効（トグルがオフ、またはAPIキー未設定）なら 403。
 - **新規エンドポイント**: `GET /ai_judge/status`。AI判定の進捗・今回の費用・累計の費用・未判定の件数を返す。
 - **新規エンドポイント**: `GET /ai_judge/settings` / `POST /ai_judge/settings`。オン/オフ・1回の上限件数・円換算レート・APIキーの取得と保存。キーの値は返さない。
 - **新規エンドポイント**: `GET /ai_judge/runs`。費用の累計と、実行ごとの集計を返す。
@@ -1512,7 +1512,7 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{"suspect_below": 0.45}'
 
 ### POST /ai_judge/start
 
-**説明**: AI判定を開始する（v3.22.0 から）。未削除（`deleted = 0`）で `detection_ai_judgements` に行が無い検出を、新しい順に最大 `max_per_run` 件（既定 50）、バックグラウンドのスレッド（`detection-ai-judge`）で1件ずつ Claude Haiku 5.5（`claude-haiku-5-5`）に判定させる。人がラベルを付けた検出も対象に含める（人のラベルと比べて精度を確かめるため）。結果は `detection_ai_judgements` に保存し、`detections.label` には書き込まない。
+**説明**: AI判定を開始する（v3.22.0 から）。未削除（`deleted = 0`）・未ラベル（`label` が空または NULL）で `detection_ai_judgements` に行が無い検出を、新しい順に最大 `max_per_run` 件（既定 50）、バックグラウンドのスレッド（`detection-ai-judge`）で1件ずつ Claude Haiku 5.5（`claude-haiku-5-5`）に判定させる。人がラベルを付けた検出は対象にしない（v3.22.1 から。v3.22.0 では含めていた）。結果は `detection_ai_judgements` に保存し、`detections.label` には書き込まない。
 
 - リクエストボディは読まない。送る画像は DB の `composite_original_path`（マーカーなしの比較明合成）だけから決め、`DETECTIONS_DIR` の外を指すパスは送らない。
 - 1件ごとに有効かどうかを読み直し、途中でオフにされた・キーを削除された場合は、処理中の1件を保存してから止まる（`aborted: "disabled"`）。
@@ -1565,7 +1565,7 @@ curl -s -X POST http://localhost:8080/ai_judge/start | jq
 | `aborted` | string \| null | 直近の実行が途中で止まった理由。`authentication_error`（キーが無効）/ `permission_denied` / `rate_limit` / `api_error_<番号>`（400・413 以外の 4xx。402 はクレジット不足、404 はモデルを使えない）/ `server_error`（5xx・529）/ `connection_error`（接続失敗・タイムアウト）/ `disabled`（途中でオフ・キー削除）/ 想定外の例外（`"型: メッセージ"` の先頭200文字）。正常終了なら `null` |
 | `active` | boolean | AI判定が有効か（`enabled` かつ `api_key_set`）。画面の出し分けはこの値だけを見る |
 | `enabled` / `api_key_set` | boolean | トグルの値と、キーが設定済みか（設定画面の表示用） |
-| `pending` | integer | 今の時点で未削除・AI未判定の件数（ラベル付きを含む） |
+| `pending` | integer | 今の時点で未削除・未ラベル・AI未判定の件数 |
 | `total_cost_usd` / `total_judged` | number / integer | 累計の費用（ドル）と判定行の件数（論理削除した検出の分も含む） |
 | `jpy_per_usd` | number | 円換算レート（表示用） |
 
