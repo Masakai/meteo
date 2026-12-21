@@ -423,6 +423,8 @@ sudo systemctl enable certbot.timer
 - **`Path.resolve()` による境界確認**: 解決後の絶対パスが `DETECTIONS_DIR` 配下に収まっていることを確認し、`..` 等を含む上位ディレクトリへのアクセスを拒否しています。
 - **検出クリップの検査**: `POST /inspection/start` と `GET /inspection/status` はパスやファイル名を受け取りません（リクエストボディも読みません）。検査スレッドは DB の `clip_path` を `DETECTIONS_DIR` からの相対パスとして `Path.resolve()` し、`DETECTIONS_DIR` 配下でなければ開かずに `skipped` / `bad_path` として記録します。
 - **検査の判定しきい値**: `GET` / `POST /inspection/settings` はパスやファイル名を受け取りません。保存先は `DETECTIONS_DIR/runtime_settings/inspection.json` に固定です。`POST` は JSON の `suspect_below` だけを読み、0〜1 の有限の数値以外（文字列・真偽値・`null`・`NaN`・`Infinity`・範囲外）は 400 で拒否します。
+- **AI判定（v3.22.0+）**: `POST /ai_judge/start` と `GET /ai_judge/status` / `GET /ai_judge/runs` はパスやファイル名を受け取りません。AI判定スレッドは DB の `composite_original_path` を `DETECTIONS_DIR` からの相対パスとして `Path.resolve()` し、`DETECTIONS_DIR` 配下でなければ送らずに `skipped` / `bad_path` として記録します（シンボリックリンクで外を指す場合も同じ）。`POST /ai_judge/settings` の保存先は `DETECTIONS_DIR/runtime_settings/` に固定です。
+- **`/image/` で `runtime_settings/` を返さない（v3.22.0+）**: `GET /image/...` は解決後のパスが `DETECTIONS_DIR/runtime_settings/` 配下なら 404 を返します（AIのAPIキー `ai_judge_key` を読ませないため）。判定は名前ではなく、解決後のパスの先頭のディレクトリが `runtime_settings` と同じ実体か（`os.path.samefile`、inode の比較）で行います。`./runtime_settings/...`・`camera1/../runtime_settings/...`・シンボリックリンク経由に加え、大文字小文字を区別しないファイルシステム（macOS、Docker Desktop の bind mount）で同じディレクトリを指す `Runtime_Settings` や `runtime_ſettings`（U+017F）も塞がります。`DETECTIONS_DIR` 配下のファイルを返すハンドラは `handle_image` だけです。
 - **URLエンコード統一**: `dashboard.py` の各ルートでは `urllib.parse.quote` により `subpath` をエンコードしてから内部ハンドラへ渡し、デコード前の `..` 混入を防いでいます。
 - **録画系 API のアクセス制御**: v3.2.0 で追加された録画予約 (`POST /camera_recording_schedule/<index>`) および録画停止 (`POST /camera_recording_stop/<index>`) 、v3.2.1 で追加された手動録画削除 (`DELETE /manual_recording/`) はダッシュボード経由でのみ使用可能です。これらのエンドポイントを外部に直接公開しないよう、リバースプロキシやファイアウォールで制御してください。
 - **MASK_BUILD_DIR 経由のホスト書き込み（v3.10.0+）**: カメラコンテナの `/confirm_mask_update` は、ダッシュボードの「マスク更新」確定時に `MASK_BUILD_DIR`（ホストの `./masks/` のコンテナマウントパス）にもマスク PNG を書き込みます。`http_handlers._write_mask_to_build_dir()` は以下の多層防御を実装しています。
@@ -507,6 +509,19 @@ find "$DETECTIONS_DIR" -name "*.jpg" -mmin -5 | while read img; do
     rm "${img}_original"
 done
 ```
+
+### AI判定の APIキーと外部送信（v3.22.0+）
+
+AI判定（Claude Haiku 5.5）を使うと、Anthropic の API キーをダッシュボードに保存し、検出画像を外部に送ります。
+
+- **保存**: キーは `detections/runtime_settings/ai_judge_key` に平文で保存し、権限は 0600 です（一時ファイルに書いてから置き換えます）。オン/オフなどの設定（`ai_judge.json`、0644）とは別のファイルです。ローカル限定運用の前提で平文保存としています。
+- **読み出し**: `GET /ai_judge/settings` はキーの値を返さず、末尾4文字（`api_key_hint`）だけを返します。`/image/` からは読めません（上記）。
+- **ログ・エラー**: ログには変更した項目名と `api_key=set` / `api_key=cleared` だけを出し、検証エラーの文にもキーを入れません。API エラーの記録（`detail`）は例外の型・ステータスコード・API のメッセージだけです。`anthropic` SDK はリクエストヘッダーをログに出すとき、認証ヘッダーを `REDACTED` に置き換えます。
+- **送信経路**: 設定画面からキーを送る通信は LAN 内の平文 HTTP です（ダッシュボードを外部に公開しない前提）。ダッシュボードから Anthropic への通信は HTTPS です。
+- **CSRF**: `POST /ai_judge/settings` と `POST /ai_judge/start` は CSRF 対策をしていません（既存の設定 API と同じ。ローカル限定運用の前提）。LAN 内の利用者が悪意のあるページを開くと、別サイトからキーの差し替え・有効化・開始（費用が発生する操作）を送られうる点に注意してください。
+- **外部送信**: 有効にすると、検出画像（マーカーなしの比較明合成。夜空と、写り込んだ家屋・地上の明かり）と検出の座標が Anthropic に送られます。既定はオフで、設定画面に明記しています。
+- **表示**: 判定理由（`reason`）と失敗の理由（`detail`）はモデルや例外が作る文字列なので、画面ではエスケープしてから表示します。
+- **無効化**: キーを削除する（設定画面の「キーを削除」）か、トグルをオフにすると API は呼ばれません。キーが漏れたおそれがあるときは、Anthropic Console でキーを無効にしてから入れ直してください。
 
 ---
 

@@ -134,6 +134,9 @@ graph LR
 | `CAMERA3_STREAM_KIND` | `webrtc` | ライブ表示方式 (`mjpeg` / `webrtc`) |
 | `CAMERA3_STREAM_URL` | `http://localhost:1984/stream.html?src=camera3&mode=webrtc&mode=mse&mode=hls&mode=mjpeg&background=false` | ライブ表示用URL |
 
+!!! note "requirements-docker.txt は両イメージで共通（v3.22.0+）"
+    `Dockerfile`（カメラ）と `Dockerfile.dashboard` は同じ `requirements-docker.txt` を使います。v3.22.0 で AI判定（Claude Haiku 5.5）用の `anthropic>=2.23,<3` が加わり、カメラのイメージにも入ります（カメラ側では使いません）。更新時は両イメージの再ビルドが必要です（`./meteor-docker.sh rebuild`）。AI判定を有効にすると、dashboard コンテナから Anthropic の API（HTTPS）へ外向きの通信が発生します。
+
 #### Dockerfile.dashboard
 
 ```dockerfile
@@ -968,7 +971,7 @@ docker compose up -d
 - `docker-compose.yml`: Docker Compose設定ファイル（自動生成）
 - `Dockerfile`: カメラコンテナ用Dockerイメージ定義
 - `Dockerfile.dashboard`: ダッシュボードコンテナ用Dockerイメージ定義
-- `requirements-docker.txt`: Python依存パッケージ
+- `requirements-docker.txt`: Python依存パッケージ（カメラと dashboard の両イメージで共通。v3.22.0 から AI判定用の `anthropic` を含む）
 - `generate_compose.py`: docker-compose.yml生成スクリプト
 - `streamers`: RTSP URLリスト（カメラ設定ファイル）
 - `streamers.sample`: streamersファイルのサンプル

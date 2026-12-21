@@ -4,3 +4,4 @@ requests>=2.25.0
 astral>=3.2
 Flask>=3.0.0
 Markdown>=3.6
+anthropic>=2.23,<3

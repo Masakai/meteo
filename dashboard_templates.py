@@ -678,6 +678,10 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 <button type="button" class="inspection-btn" id="inspection-start-btn" onclick="startInspection()">検査</button>
                 <span class="inspection-status" id="inspection-status"></span>
             </div>
+            <div class="inspection-main" id="ai-judge-main" style="display:none">
+                <button type="button" class="inspection-btn" id="ai-judge-start-btn" onclick="startAiJudge()">AI判定</button>
+                <span class="inspection-status" id="ai-judge-status"></span>
+            </div>
             <button type="button" class="inspection-suspect-btn" id="inspection-suspect-btn" style="display:none" onclick="enterSuspectMode()"></button>
         </div>
         <div class="detection-calendar-toolbar">
@@ -1587,6 +1591,28 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         .inspection-status {{
             color: #4e6880;
             font-size: 0.85em;
+        }}
+        .ai-judge-box {{
+            margin: 4px 0;
+            padding: 4px 8px;
+            border-radius: 4px;
+            background: #f3f0fa;
+            border: 1px solid #8a6fc4;
+            color: #4a3780;
+            font-size: 0.75em;
+        }}
+        .ai-judge-reason {{
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            cursor: pointer;
+        }}
+        .ai-judge-reason.expanded {{
+            display: block;
+        }}
+        .ai-judge-cost {{
+            color: #6b5a99;
         }}
         .auto-suspect-badge {{
             display: inline-block;
@@ -3514,6 +3540,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         let suspectMode = false; // 印付き一覧モード（自動判定：流星でないかも・未ラベル）
         let inspectionPollTimer = null;
         let inspectionWasRunning = false;
+        let aiJudgePollTimer = null;
+        let aiJudgeWasRunning = false;
+        let aiJudgeJpyPerUsd = 0;
         let detectionCalendarYear = new Date().getFullYear();
         const detectionPollBaseDelay = 5000;
         const detectionPollMaxDelay = 30000;
@@ -3736,6 +3765,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 // 人が「流星」にした検出はバッジを出さない（「それ以外」・未ラベルは出す）
                 const suspectBadgeHidden = d.labeled && normalizedLabel === 'detected';
                 const suspectBadge = d.auto_suspect ? `<div class="auto-suspect-badge"${{suspectBadgeHidden ? ' style="display:none"' : ''}}>自動判定：流星でないかも</div>` : '';
+                const aiJudgeBox = d.ai_judge ? renderAiJudgeBox(d.ai_judge) : '';
                 const radioName = `label-${{cameraKey}}-${{d.id || d.time}}-${{idx}}`.replace(/[^a-zA-Z0-9_-]/g, '_');
                 const videoAction = d.mp4
                     ? `<span class="detection-link" onclick="showVideo('${{d.mp4}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">${{isManualRecording ? 'プレビュー' : 'VIDEO'}}</span>`
@@ -3773,6 +3803,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 const bodyContent = `
                         <div class="time">${{d.time}} | ${{cameraLabel}}</div>
                         ${{suspectBadge}}
+                        ${{aiJudgeBox}}
                         ${{thumb}}
                         <div>${{metaText}}</div>
                         <div class="detection-actions">
@@ -3911,6 +3942,104 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 .finally(() => refreshInspectionStatus());
         }}
 
+        // --- AI判定（Claude Haiku 5.5） ---
+        // reason・detail はモデルや例外が作る文字列なので、innerHTML に入れる前に必ず通す
+        function escapeHtml(value) {{
+            return String(value ?? '').replace(/[&<>"']/g, (c) => ({{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }})[c]);
+        }}
+
+        function formatAiCost(usd) {{
+            const value = Number(usd) || 0;
+            const text = '$' + value.toFixed(value < 0.01 ? 5 : 4);
+            if (!aiJudgeJpyPerUsd) return text;
+            const jpy = value * aiJudgeJpyPerUsd;
+            return `${{text}}（約${{jpy.toFixed(jpy < 1 ? 2 : 1)}}円）`;
+        }}
+
+        const aiJudgeLabelNames = {{ meteor: '流星', plane: '飛行機', bird: '鳥', contrail: '飛行機雲', other: 'その他' }};
+        const aiJudgeStatusNames = {{ refused: '拒否', failed: '失敗', skipped: 'スキップ' }};
+        const aiJudgeAbortedTexts = {{
+            authentication_error: 'APIキーが無効です',
+            permission_denied: 'APIキーに権限がありません',
+            rate_limit: 'レート制限で止まりました。時間をおいて再実行してください',
+            api_error_402: 'クレジット不足で止まりました。Anthropic Console で残高・支払いを確かめてください',
+            api_error_404: 'モデルを使えません（404）。Anthropic Console でモデルの利用可否を確かめてください',
+            server_error: 'APIのサーバーエラーで止まりました',
+            connection_error: 'APIに接続できませんでした',
+            disabled: '無効にされたため止まりました',
+        }};
+
+        function renderAiJudgeBox(j) {{
+            const head = j.status === 'ok'
+                ? `AI: ${{escapeHtml(aiJudgeLabelNames[j.label] || j.label)}} ${{Math.round((Number(j.confidence) || 0) * 100)}}%`
+                : `AI: 判定できず（${{escapeHtml((aiJudgeStatusNames[j.status] || j.status) + (j.detail ? ': ' + j.detail : ''))}}）`;
+            const reason = j.reason
+                ? `<div class="ai-judge-reason" onclick="this.classList.toggle('expanded')">${{escapeHtml(j.reason)}}</div>`
+                : '';
+            const cost = j.status === 'skipped'
+                ? ''
+                : `<div class="ai-judge-cost">${{escapeHtml(formatAiCost(j.cost_usd))}}・入力 ${{(Number(j.input_tokens) || 0).toLocaleString()}} / 出力 ${{(Number(j.output_tokens) || 0).toLocaleString()}}</div>`;
+            return `<div class="ai-judge-box"><div>${{head}}</div>${{reason}}${{cost}}</div>`;
+        }}
+
+        function renderAiJudgeStatus(st) {{
+            const box = document.getElementById('ai-judge-main');
+            const btn = document.getElementById('ai-judge-start-btn');
+            const el = document.getElementById('ai-judge-status');
+            if (!box || !btn || !el) return;
+            const rate = Number(st.jpy_per_usd) || 0;
+            if (rate !== aiJudgeJpyPerUsd) {{
+                aiJudgeJpyPerUsd = rate;
+                // 一覧の円表示を新しいレートで描き直す
+                if (detectionRecords.some((d) => d.ai_judge)) renderSelectedDetections();
+            }}
+            // 無効（トグルがオフ、またはキー未設定）のときはボタン・状態・累計を出さない
+            box.style.display = st.active ? '' : 'none';
+            if (!st.active) return;
+            if (st.running) {{
+                btn.disabled = true;
+                btn.textContent = 'AI判定中…';
+                el.textContent = `AI判定中 ${{st.done}}/${{st.total}}・${{formatAiCost(st.run_cost_usd)}}`;
+                return;
+            }}
+            btn.disabled = false;
+            btn.textContent = 'AI判定';
+            const parts = [];
+            if (st.aborted) parts.push(aiJudgeAbortedTexts[st.aborted] || `AI判定が途中で止まりました（${{st.aborted}}）`);
+            if (st.run_id) parts.push(`今回 ${{st.done}}件 ${{formatAiCost(st.run_cost_usd)}}`);
+            parts.push(`累計 ${{formatAiCost(st.total_cost_usd)}}`);
+            parts.push(`未判定 ${{st.pending}}件`);
+            el.textContent = parts.join(' / ');
+        }}
+
+        function refreshAiJudgeStatus() {{
+            return fetch('/ai_judge/status', {{ cache: 'no-store' }})
+                .then(r => r.json())
+                .then(st => {{
+                    renderAiJudgeStatus(st);
+                    // WAL のため /detections_mtime では判定結果の書き込みを拾えない。完了時に取り直す（検査と同じ）
+                    const finished = aiJudgeWasRunning && !st.running;
+                    if (finished && !dashboardBackgroundPaused) {{
+                        updateDetections();
+                    }}
+                    aiJudgeWasRunning = !!st.running || (finished && dashboardBackgroundPaused);
+                    if (aiJudgePollTimer) {{
+                        clearTimeout(aiJudgePollTimer);
+                        aiJudgePollTimer = null;
+                    }}
+                    if (aiJudgeWasRunning) {{
+                        aiJudgePollTimer = setTimeout(refreshAiJudgeStatus, 3000);
+                    }}
+                }})
+                .catch(err => console.warn('AI judge status fetch error:', err));
+        }}
+
+        function startAiJudge() {{
+            fetch('/ai_judge/start', {{ method: 'POST' }})
+                .catch(err => console.warn('AI judge start error:', err))
+                .finally(() => refreshAiJudgeStatus());
+        }}
+
         function updateDetections() {{
             if (!detectionsPageEnabled) {{
                 return Promise.resolve();
@@ -3930,8 +4059,10 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     }}
                     detectionPollDelay = detectionPollBaseDelay;
                     totalEl.textContent = data.total;
+                    // AI判定のオン/オフ・キー・円レートの変更は一覧の中身を変えないことがあるので、キーの比較より前に状態を取り直す
+                    if (!aiJudgeWasRunning) refreshAiJudgeStatus();
                     const detectionsKey = (data.recent || []).map(d =>
-                        `${{d.id || ''}}|${{d.camera}}|${{d.camera_display || d.camera}}|${{d.time}}|${{d.confidence}}|${{d.image}}|${{d.mp4}}|${{d.composite_original}}|${{d.label || ''}}|${{d.source_type || ''}}|${{d.auto_suspect ? 1 : 0}}|${{d.labeled ? 1 : 0}}`
+                        `${{d.id || ''}}|${{d.camera}}|${{d.camera_display || d.camera}}|${{d.time}}|${{d.confidence}}|${{d.image}}|${{d.mp4}}|${{d.composite_original}}|${{d.label || ''}}|${{d.source_type || ''}}|${{d.ai_judge ? `${{d.ai_judge.status}}:${{d.ai_judge.label}}:${{d.ai_judge.confidence}}` : ''}}|${{d.auto_suspect ? 1 : 0}}|${{d.labeled ? 1 : 0}}`
                     ).join('||');
                     if (detectionsKey === lastDetectionsKey) {{
                         return;
@@ -4014,6 +4145,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             setupDetectionCalendarControls();
             bootDetectionSection();
             refreshInspectionStatus();
+            refreshAiJudgeStatus();
         }}
         if (cameraPageEnabled) {{
             startCameraSection();

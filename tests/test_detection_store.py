@@ -561,3 +561,71 @@ class TestInspections:
         detection_store.sync_camera_from_jsonl("cam1", cam_dir, db, _make_normalize_fn())
         assert detection_store.get_inspection_flags(db, 0.5) == {"a1"}
         assert detection_store.get_detection_by_id(db, "a1") is not None
+
+
+def _ai_row(det_id, run_id="2024-02-01T00:00:00", status="ok", input_tokens=1000, output_tokens=100, cost=0.001,
+            judged_at="2024-02-01T00:00:05"):
+    return {
+        "detection_id": det_id, "run_id": run_id, "status": status,
+        "label": "meteor" if status == "ok" else None, "confidence": 0.9 if status == "ok" else None,
+        "reason": "r", "detail": "", "model": "claude-haiku-5-5", "prompt_version": "v1",
+        "input_tokens": input_tokens, "output_tokens": output_tokens, "cost_usd": cost, "judged_at": judged_at,
+    }
+
+
+class TestAiJudgements:
+    def test_list_ai_unjudged_filters_and_orders(self, db, tmp_path):
+        _sync_records(db, tmp_path, [
+            {"id": "old", "timestamp": "2024-01-01T00:00:00", "composite_original_path": "cam1/old.jpg"},
+            {"id": "new", "timestamp": "2024-01-04T00:00:00"},
+            {"id": "meteor", "timestamp": "2024-01-03T00:00:00", "label": "detected"},
+            {"id": "deleted", "timestamp": "2024-01-02T00:00:00"},
+            {"id": "done", "timestamp": "2024-01-02T00:00:00"},
+        ])
+        detection_store.soft_delete(db, "deleted")
+        detection_store.save_ai_judgement(db, _ai_row("done"))
+        rows = detection_store.list_ai_unjudged(db, 50)
+        # ラベル付きは含める。削除済み・判定済みは除く
+        assert [r["id"] for r in rows] == ["new", "meteor", "old"]
+        assert rows[2]["composite_original_path"] == "cam1/old.jpg"
+        assert set(rows[0]) == {"id", "camera", "composite_original_path", "raw_json"}
+        assert [r["id"] for r in detection_store.list_ai_unjudged(db, 2)] == ["new", "meteor"]
+        assert detection_store.count_ai_unjudged(db) == 3
+
+    def test_second_save_is_ignored(self, db):
+        detection_store.save_ai_judgement(db, _ai_row("a", cost=0.001))
+        detection_store.save_ai_judgement(db, _ai_row("a", status="failed", cost=0.5))
+        assert detection_store.get_ai_judgements(db)["a"]["status"] == "ok"
+        assert detection_store.sum_ai_costs(db)["cost_usd"] == pytest.approx(0.001)
+
+    def test_get_ai_judgements(self, db):
+        detection_store.save_ai_judgement(db, _ai_row("a"))
+        assert detection_store.get_ai_judgements(db) == {"a": {
+            "status": "ok", "label": "meteor", "confidence": 0.9, "reason": "r", "detail": "",
+            "input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.001,
+        }}
+
+    def test_totals_and_runs(self, db, tmp_path):
+        _sync_records(db, tmp_path, [{"id": "a", "timestamp": "2024-01-01T00:00:00"}])
+        assert detection_store.sum_ai_costs(db) == {"count": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0}
+        assert detection_store.list_ai_runs(db) == []
+        r1, r2 = "2024-02-01T00:00:00", "2024-02-02T00:00:00"
+        detection_store.save_ai_judgement(db, _ai_row("a", r1, judged_at="2024-02-01T00:00:03"))
+        detection_store.save_ai_judgement(db, _ai_row("b", r1, status="refused", judged_at="2024-02-01T00:00:09"))
+        detection_store.save_ai_judgement(db, _ai_row("c", r2, status="skipped", input_tokens=0, output_tokens=0,
+                                                      cost=0))
+        detection_store.save_ai_judgement(db, _ai_row("d", r2, status="failed"))
+        # 検出を論理削除しても費用の累計は減らない
+        detection_store.soft_delete(db, "a")
+        totals = detection_store.sum_ai_costs(db)
+        assert (totals["count"], totals["input_tokens"], totals["output_tokens"]) == (4, 3000, 300)
+        assert totals["cost_usd"] == pytest.approx(0.003)
+        runs = detection_store.list_ai_runs(db)
+        assert [r["run_id"] for r in runs] == [r2, r1]
+        assert {k: runs[1][k] for k in ("count", "ok", "refused", "failed", "skipped", "input_tokens",
+                                         "output_tokens", "finished_at")} == {
+            "count": 2, "ok": 1, "refused": 1, "failed": 0, "skipped": 0, "input_tokens": 2000,
+            "output_tokens": 200, "finished_at": "2024-02-01T00:00:09",
+        }
+        assert runs[0]["cost_usd"] == pytest.approx(0.001)
+        assert [r["run_id"] for r in detection_store.list_ai_runs(db, limit=1)] == [r2]

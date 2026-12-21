@@ -39,6 +39,7 @@ graph TB
         CamHandlers["dashboard_camera_handlers.py<br/>スナップショット・マスク・録画・YouTube"]
         Store["detection_store.py<br/>SQLite CRUD + JSONL同期"]
         Inspect["dashboard_inspection.py<br/>検出クリップの検査スレッド"]
+        AiJudge["dashboard_ai_judge.py<br/>AI判定スレッド（Claude Haiku 5.5）"]
     end
 
     Go2RTC["go2rtc<br/>:1984 / :8555"]
@@ -66,6 +67,10 @@ graph TB
     Routes --> Inspect
     Inspect -->|"結果を保存"| Store
     Inspect -->|"クリップを読む"| Media
+    Routes --> AiJudge
+    AiJudge -->|"結果と費用を保存"| Store
+    AiJudge -->|"比較明合成を読む"| Media
+    AiJudge -->|"HTTPS (anthropic SDK)"| ClaudeAPI["Claude API<br/>claude-haiku-5-5"]
     Store -->|"read / UPDATE deleted=1"| SQLiteDB
     Routes -->|"sync_camera_from_jsonl"| JSONL
     CamHandlers -->|"HTTP"| HTTP
@@ -388,7 +393,7 @@ JSONL はあくまで検出エンジン側の追記専用ログであり、`clip
 HTTP エンドポイントの完全仕様は [API_REFERENCE.md](API_REFERENCE.md) を参照してください。ここではアーキテクチャ上のポイントのみ記載します。
 
 - **カメラコンテナ側**: `/stream` (MJPEG)、`/stats`、`/recording/*`、`/update_mask` / `/confirm_mask_update` / `/discard_mask_update`、`/apply_settings`。実装は `http_handlers.py` の `MJPEGHandler` クラス。
-- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}`、`/inspection/start`、`/inspection/status`、`/inspection/settings` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
+- **ダッシュボード側**: `/health`、`/detections`、`/detection/{camera}/{id}` (DELETE)、`/detection_label`、`/stats`、`/stats_data`、`/camera_stats/{index}`、`/camera_recording_*`、`/camera_embed/{index}`、`/go2rtc_asset/{name}`、`/youtube_start|stop|status/{index}`、`/bulk_delete_non_meteor/{camera_name}`、`/inspection/start`、`/inspection/status`、`/inspection/settings`、`/ai_judge/start`、`/ai_judge/status`、`/ai_judge/settings`、`/ai_judge/runs` など。実装は `dashboard_routes.py` / `dashboard_camera_handlers.py`。
 
 なお、ダッシュボードの検出 API（`/detections` / `/detection/{camera}/{id}` / `/detection_label`）は SQLite (`detection_store.py`) を介して動作し、論理削除と参照カウントベースのファイル削除を行います（「検出結果削除シーケンス」節参照）。
 
@@ -472,6 +477,40 @@ sequenceDiagram
     Routes-->>Browser: recent[].auto_suspect / labeled
 ```
 
+### 10. AI判定（Claude Haiku 5.5）（v3.22.0+）
+- 「最近の検出」の「AI判定」ボタンが `POST /ai_judge/start` を呼ぶ。検査と同じ形で、ダッシュボードのプロセス内に AI判定スレッド（`detection-ai-judge`、daemon）を1本起動する。二重起動はモジュール変数と `Lock` で防ぐ（実行中は 409）。`dashboard_inspection.py` とは共通化していない
+- 有効かどうかは `dashboard_ai_judge.is_active()`（トグルがオン かつ APIキー設定済み）の1か所で決める。開始 API（無効なら 403）、`/ai_judge/status` の `active`、`/detections` の `ai_judge` の出し分けはすべてこの値を使う。既定はオフ。スレッドは1件ごとに `is_active()` を読み直し、途中でオフにされた・キーを削除された場合は処理中の1件を保存してから止まる
+- 対象は未削除で AI判定がまだの検出。人がラベルを付けた検出も含める（検査の条件とは別）。新しい順に1回 `max_per_run` 件（既定 50、最大 500）まで
+- 呼び出しは `anthropic` SDK の `client.messages.create()`（モデル `claude-haiku-5-5`、`output_config` に `"effort": "low"` と `anthropic.transform_schema(AiJudgement)` の JSON スキーマ、`max_tokens=4000`）。usage を先に記録し、`stop_reason` を確かめてから本文の text を Pydantic の `AiJudgement.model_validate_json` で検証する（`messages.parse()` は検証が先で、型に合わない応答では usage を取れないため使わない）。画像は `composite_original_path`（マーカーなしの比較明合成）を縮小せず base64 で送り、検出の始点・終点の座標を文章で添える。クライアントは実行ごとに1つ作り、タイムアウトは60秒。リトライは SDK の既定（2回）に任せる
+- 結果は `detection_ai_judgements` に1件1行で保存し（`INSERT OR IGNORE`）、更新も削除もしない。`detections.label` には書かない。ドル額は保存時に `usage` のトークン数と単価（入力が 100K トークン以下なら 入力 $0.10 / 出力 $0.50 per 1M、超えると $0.50 / $2.50）で確定して `cost_usd` に入れる。累計・実行ごと・1件ごとの費用は、このテーブルの SUM / GROUP BY で出す。円は表示時に円換算レートを掛ける
+- 失敗の扱い: 拒否（`refusal`）・打ち切り（`max_tokens`）・応答が型に合わない・400 / 413 などその件の問題は行を書いて次へ進む。キーの誤り（401）・権限（403）・レート制限（429）・それ以外の 4xx（402 クレジット不足、404 モデルを使えない など）・サーバーエラー（5xx・529）・接続失敗は、行を書かずに実行ごと止め、次回に回す
+- 設定は `DETECTIONS_DIR/runtime_settings/ai_judge.json`（0644）、APIキーは `runtime_settings/ai_judge_key`（0600）。`GET /image/...` は `runtime_settings/` 配下を返さない
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Routes as dashboard_routes.py
+    participant AI as dashboard_ai_judge.py<br/>(AI判定スレッド)
+    participant Store as detection_store.py
+    participant API as Claude API (claude-haiku-5-5)
+
+    Browser->>Routes: POST /ai_judge/start
+    Routes->>AI: start()
+    AI->>AI: is_active() を確認（無効なら 403）
+    AI->>Store: list_ai_unjudged(limit=max_per_run)
+    Routes-->>Browser: {started: true, total, run_id}
+    loop 対象1件ずつ（新しい順）
+        AI->>AI: is_active() を読み直す（無効なら停止）
+        AI->>AI: composite_original を resolve() して DETECTIONS_DIR 配下か確認
+        AI->>API: messages.create（画像 base64 + 座標の文章 + JSON スキーマ）
+        API-->>AI: content / usage / stop_reason
+        AI->>Store: save_ai_judgement()（INSERT OR IGNORE、cost_usd を確定）
+    end
+    Browser->>Routes: GET /ai_judge/status（3秒ごと）
+    Browser->>Routes: GET /detections（完了時）
+    Routes-->>Browser: recent[].ai_judge
+```
+
 ## マスクライフサイクル
 
 マスク画像は「ビルド時マスク」と「ランタイムマスク」の2段階で管理されます。
@@ -508,6 +547,7 @@ sequenceDiagram
 - `dashboard_camera_handlers.py`: カメラ操作系ハンドラ（スナップショット・マスク・再起動・YouTube配信）
 - `dashboard_templates.py`: HTMLテンプレート生成
 - `dashboard_inspection.py`: 検出クリップの検査（判定関数と検査スレッド）
+- `dashboard_ai_judge.py`: 検出画像の AI判定（設定・APIキーの読み書き、Claude の呼び出し、AI判定スレッド）
 - `detection_store.py`: SQLite操作・JSONL増分同期
 - `CHANGELOG.md`: バージョン履歴
 - `API_REFERENCE.md`: API 仕様の詳細ドキュメント

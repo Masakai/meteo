@@ -286,6 +286,28 @@ environment:
 
 値の決め方と、印が付く件数の確かめ方は [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) の「検出クリップの検査」を参照してください。
 
+### AI判定（Claude Haiku 5.5）（再ビルド不要）（v3.22.0）
+
+「AI判定」ボタン（検出画像を Claude Haiku 5.5 に判定させる機能）の設定は、環境変数ではなく `/settings` の「AI判定（Claude Haiku 5.5）」欄で行います。カメラ設定の「適用」ボタンとは別に、欄内の「保存」で保存します。既定はオフです。
+
+| 項目 | 既定値 | 範囲 | 説明 |
+|---|---|---|---|
+| `enabled` | `false` | `true` / `false` | 機能のオン/オフ。オフでも保存済みの判定結果と費用の記録は消えない |
+| `max_per_run` | 50 | 1〜500 の整数 | 1回の「AI判定」で処理する最大件数 |
+| `jpy_per_usd` | 150 | 1〜1000 | 円換算レート（表示用）。既定値は目安なので、実勢に合わせて直す |
+| APIキー | なし | 20〜300 文字の ASCII 印字可能文字（空白なし） | Anthropic の API キー（従量課金）。設定画面からは値を読み出せない（末尾4文字だけ表示） |
+
+| 項目 | 値 |
+|---|---|
+| 有効になる条件 | トグルがオン **かつ** APIキー設定済み。キー未設定なら、トグルがオンでもオフと同じ（「AI判定」ボタンは出ず、開始 API は 403） |
+| 保存先（設定） | `detections/runtime_settings/ai_judge.json`（コンテナ内は `/output/runtime_settings/ai_judge.json`。権限 0644）。ファイルが無い・壊れている・範囲外の項目は既定値 |
+| 保存先（APIキー） | `detections/runtime_settings/ai_judge_key`（キーの文字列のみ。権限 0600）。`/image/...` からは読めない（`runtime_settings` と同じ実体のディレクトリを指すパスは、書き方によらず 404） |
+| API | `GET /ai_judge/settings` / `POST /ai_judge/settings`（[API_REFERENCE.md](API_REFERENCE.md)） |
+| 反映 | 保存した時点で反映（再起動は不要）。実行中にオフにする・キーを削除すると、処理中の1件の後に止まる |
+| 固定値 | モデル `claude-haiku-5-5`、単価（入力 $0.10 / 出力 $0.50 per 1M トークン。入力が 100K トークンを超える呼び出しは $0.50 / $2.50）は `dashboard_ai_judge.py` の定数で、設定項目ではない |
+
+使い方と費用の見方は [OPERATIONS_GUIDE.md](OPERATIONS_GUIDE.md) の「検出画像の AI判定」を参照してください。
+
 ---
 
 ## SQLite 検出データベース（v3.6.0+）

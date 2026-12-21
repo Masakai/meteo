@@ -501,6 +501,46 @@ def render_settings_html(cameras, version):
             </div>
             <div class="status" id="inspection_status">読み込み中...</div>
         </div>
+
+        <div class="panel" id="ai_judge_panel">
+            <h2>AI判定（Claude Haiku 5.5）</h2>
+            <p class="help-note">「最近の検出」の「AI判定」ボタンで、未判定の検出の画像（マーカーなしの比較明合成）を Claude Haiku 5.5 に送り、流星・飛行機・鳥などを判定させます。人のラベルとは別に保存します。API は従量課金です。有効にすると検出画像（夜空と、写り込んだ家屋・地上の明かり）が Anthropic に送られます。オフにしても保存済みの判定結果と費用の記録は消えません。上のカメラ設定とは別に、この欄の「保存」で保存します。</p>
+            <div class="grid">
+                <div>
+                    <label><input id="ai_judge_enabled" type="checkbox" style="width:auto;height:auto"> AI判定を有効にする</label>
+                    <div class="help-note" id="ai_judge_key_warning" style="display:none;color:#c0392b">APIキー未設定のため無効</div>
+                </div>
+                <div>
+                    <label for="ai_judge_api_key">APIキー（現在: <span id="ai_judge_key_state">-</span>）</label>
+                    <input id="ai_judge_api_key" type="password" autocomplete="off" placeholder="変更するときだけ入力">
+                    <div class="toolbar" style="margin:6px 0 0;">
+                        <button class="btn" id="ai_judge_clear_key_btn" type="button" onclick="clearAiJudgeKey()">キーを削除</button>
+                    </div>
+                </div>
+                <div>
+                    <label for="ai_judge_max_per_run">1回の上限件数（1〜500、既定値 <span id="ai_judge_default_max">-</span>）</label>
+                    <input id="ai_judge_max_per_run" type="number" min="1" max="500" step="1">
+                </div>
+                <div>
+                    <label for="ai_judge_jpy_per_usd">円換算レート（円/ドル、1〜1000、既定値 <span id="ai_judge_default_rate">-</span>）</label>
+                    <input id="ai_judge_jpy_per_usd" type="number" min="1" max="1000" step="any">
+                </div>
+            </div>
+            <p class="help-note" id="ai_judge_price">-</p>
+            <div class="toolbar" style="margin:12px 0 0;">
+                <button class="btn" id="ai_judge_save_btn" type="button" onclick="saveAiJudgeSettings()">保存</button>
+            </div>
+            <div class="status" id="ai_judge_status">読み込み中...</div>
+            <p class="help-note" id="ai_judge_total">-</p>
+            <div style="overflow-x:auto;">
+                <table class="help-table">
+                    <thead>
+                        <tr><th>開始時刻</th><th>件数</th><th>ok / 拒否 / 失敗 / スキップ</th><th>入力 / 出力トークン</th><th>ドル</th><th>円</th></tr>
+                    </thead>
+                    <tbody id="ai_judge_runs"></tbody>
+                </table>
+            </div>
+        </div>
     </div>
     <script>
         let processMinDim = 0;  // カメラの処理解像度 min(幅, 高さ)。exclude_edge_ratio の px 変換に使用
@@ -831,9 +871,139 @@ def render_settings_html(cameras, version):
             }}
         }}
 
+        // --- AI判定 ---
+        let aiJudgeRate = 0;
+
+        function setAiJudgeStatus(message) {{
+            document.getElementById('ai_judge_status').textContent = message;
+        }}
+
+        function formatUsd(usd) {{
+            const value = Number(usd) || 0;
+            return '$' + value.toFixed(value < 0.01 ? 5 : 4);
+        }}
+
+        function formatJpy(usd) {{
+            const jpy = (Number(usd) || 0) * aiJudgeRate;
+            return '約' + jpy.toFixed(jpy < 1 ? 2 : 1) + '円';
+        }}
+
+        function showAiJudgeSettings(data) {{
+            aiJudgeRate = Number(data.jpy_per_usd) || 0;
+            document.getElementById('ai_judge_enabled').checked = !!data.enabled;
+            document.getElementById('ai_judge_key_warning').style.display = data.enabled && !data.api_key_set ? '' : 'none';
+            document.getElementById('ai_judge_key_state').textContent = data.api_key_set ? '設定済み（' + data.api_key_hint + '）' : '未設定';
+            document.getElementById('ai_judge_api_key').value = '';
+            document.getElementById('ai_judge_max_per_run').value = data.max_per_run;
+            document.getElementById('ai_judge_default_max').textContent = data.default_max_per_run;
+            document.getElementById('ai_judge_jpy_per_usd').value = data.jpy_per_usd;
+            document.getElementById('ai_judge_default_rate').textContent = data.default_jpy_per_usd;
+            const p = data.price_usd_per_mtok || {{}};
+            document.getElementById('ai_judge_price').textContent =
+                '単価（' + data.model + '、100万トークンあたり）: 入力 $' + p.input + ' / 出力 $' + p.output
+                + '（入力が10万トークンを超える呼び出しは 入力 $' + p.input_over_100k + ' / 出力 $' + p.output_over_100k + '）。'
+                + '1件あたりの目安は $0.001 以下（' + formatJpy(0.001) + '以下）です。';
+        }}
+
+        async function loadAiJudgeRuns() {{
+            const res = await fetch('/ai_judge/runs', {{ cache: 'no-store' }});
+            const data = await res.json();
+            if (!res.ok || data.success === false) {{
+                throw new Error(extractApiError(data, '実行履歴の取得に失敗しました'));
+            }}
+            aiJudgeRate = Number(data.jpy_per_usd) || aiJudgeRate;
+            const total = data.total || {{}};
+            document.getElementById('ai_judge_total').textContent =
+                '累計: ' + total.count + ' 件 / 入力 ' + Number(total.input_tokens || 0).toLocaleString()
+                + ' / 出力 ' + Number(total.output_tokens || 0).toLocaleString() + ' トークン / '
+                + formatUsd(total.cost_usd) + '（' + formatJpy(total.cost_usd) + '）';
+            const tbody = document.getElementById('ai_judge_runs');
+            tbody.textContent = '';
+            (data.runs || []).forEach((run) => {{
+                const tr = document.createElement('tr');
+                [
+                    run.run_id,
+                    run.count,
+                    run.ok + ' / ' + run.refused + ' / ' + run.failed + ' / ' + run.skipped,
+                    Number(run.input_tokens || 0).toLocaleString() + ' / ' + Number(run.output_tokens || 0).toLocaleString(),
+                    formatUsd(run.cost_usd),
+                    formatJpy(run.cost_usd),
+                ].forEach((value) => {{
+                    const td = document.createElement('td');
+                    td.textContent = String(value);
+                    tr.appendChild(td);
+                }});
+                tbody.appendChild(tr);
+            }});
+        }}
+
+        async function loadAiJudgeSettings() {{
+            try {{
+                const res = await fetch('/ai_judge/settings', {{ cache: 'no-store' }});
+                const data = await res.json();
+                if (!res.ok || data.success === false) {{
+                    throw new Error(extractApiError(data, 'AI判定の設定の取得に失敗しました'));
+                }}
+                showAiJudgeSettings(data);
+                await loadAiJudgeRuns();
+                setAiJudgeStatus('現在値を読み込みました');
+            }} catch (e) {{
+                setAiJudgeStatus('取得失敗: ' + e);
+            }}
+        }}
+
+        async function postAiJudgeSettings(payload, doneMessage) {{
+            setAiJudgeStatus('保存中...');
+            try {{
+                const res = await fetch('/ai_judge/settings', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify(payload),
+                }});
+                const data = await res.json();
+                if (!res.ok || data.success === false) {{
+                    throw new Error(extractApiError(data, 'AI判定の設定の保存に失敗しました'));
+                }}
+                showAiJudgeSettings(data);
+                await loadAiJudgeRuns();
+                setAiJudgeStatus(doneMessage);
+            }} catch (e) {{
+                setAiJudgeStatus('保存失敗: ' + e);
+            }}
+        }}
+
+        function saveAiJudgeSettings() {{
+            const maxRaw = document.getElementById('ai_judge_max_per_run').value.trim();
+            const rateRaw = document.getElementById('ai_judge_jpy_per_usd').value.trim();
+            const maxPerRun = Number(maxRaw);
+            const rate = Number(rateRaw);
+            if (maxRaw === '' || !Number.isInteger(maxPerRun) || maxPerRun < 1 || maxPerRun > 500) {{
+                setAiJudgeStatus('1回の上限件数は 1〜500 の整数を入力してください');
+                return;
+            }}
+            if (rateRaw === '' || !Number.isFinite(rate) || rate < 1 || rate > 1000) {{
+                setAiJudgeStatus('円換算レートは 1〜1000 の数値を入力してください');
+                return;
+            }}
+            const payload = {{
+                enabled: document.getElementById('ai_judge_enabled').checked,
+                max_per_run: maxPerRun,
+                jpy_per_usd: rate,
+            }};
+            const key = document.getElementById('ai_judge_api_key').value.trim();
+            if (key) payload.api_key = key;
+            postAiJudgeSettings(payload, '保存しました');
+        }}
+
+        function clearAiJudgeKey() {{
+            if (!confirm('APIキーを削除しますか？削除するとAI判定は無効になります。')) return;
+            postAiJudgeSettings({{ clear_api_key: true }}, 'APIキーを削除しました');
+        }}
+
         onTargetChange();
         loadCurrent();
         loadInspectionSettings();
+        loadAiJudgeSettings();
     </script>
     </div>
     </main>

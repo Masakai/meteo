@@ -125,6 +125,50 @@ CREATE TABLE IF NOT EXISTS detection_inspections (
 - `bulk_delete_non_meteor` が JSONL を書き直して再同期しても、`detections` は `INSERT OR IGNORE` なので行も ID も変わらず、検査結果との対応は保たれる。
 - 旧版に戻してもテーブルが残るだけで、旧版は読まない。
 
+### detection_ai_judgements テーブル（v3.22.0+）
+
+ダッシュボードの「AI判定」ボタン（`POST /ai_judge/start`）が、Claude Haiku 5.5 による判定の結果と費用を保存するテーブル。人のラベル（`detections.label`）とは別に持ち、`label` 列には書き込まない。
+
+```sql
+CREATE TABLE IF NOT EXISTS detection_ai_judgements (
+    detection_id   TEXT PRIMARY KEY,
+    run_id         TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    label          TEXT,
+    confidence     REAL,
+    reason         TEXT DEFAULT '',
+    detail         TEXT DEFAULT '',
+    model          TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cost_usd       REAL NOT NULL DEFAULT 0,
+    judged_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_judge_run ON detection_ai_judgements(run_id);
+```
+
+| カラム | 説明 |
+|---|---|
+| `detection_id` | `detections.id`。外部キーは付けない |
+| `run_id` | 実行の開始時刻（ISO 8601、秒まで）。実行ごとの集計に使う |
+| `status` | `ok`（判定できた）/ `refused`（モデルが拒否）/ `failed`（打ち切り・応答が型に合わない・400・413）/ `skipped`（送らなかった） |
+| `label` | `meteor` / `plane` / `bird` / `contrail` / `other`。`ok` 以外は NULL |
+| `confidence` | 0〜1（範囲外は丸めて保存）。`ok` 以外は NULL |
+| `reason` | 判定の根拠（モデルが書いた日本語。先頭200文字） |
+| `detail` | 失敗・スキップの理由。`refusal` / `max_tokens` / `invalid_output`（応答の本文が無い、または JSON が型に合わない）/ `<例外の型> <ステータス>: <API のメッセージ>`（400・413） / `image_missing` / `bad_path`（`DETECTIONS_DIR` の外を指すパス）/ `unsupported_type`（jpg・png 以外）/ `image_too_large`（base64 で 10MB 超） |
+| `model` | 応答の `model`。`skipped` などAPIを呼ばなかった行は定数のモデル ID |
+| `prompt_version` | プロンプトの版（`dashboard_ai_judge.PROMPT_VERSION`。現在は `v1`） |
+| `input_tokens` / `output_tokens` | 応答の `usage` のトークン数。API を呼ばなかった行（`skipped`）と、API がリクエストを受け付けなかった行（400・413）は 0。`refusal`・`max_tokens`・`invalid_output` は応答の usage を入れる |
+| `cost_usd` | 保存時に確定したドル額。入力が 100K トークン以下なら 入力 $0.10 / 出力 $0.50 per 1M、超えると $0.50 / $2.50 |
+| `judged_at` | 判定日時（ISO 8601、ローカル時刻、秒まで） |
+
+- 一度保存した行は上書きも削除もしない（`INSERT OR IGNORE`）。費用の記録を残すため。累計・実行ごと・1件ごとの費用はすべてこのテーブルの SUM / GROUP BY で出す（実行履歴の専用テーブルは無い）。
+- ドル額を保存時に確定するのは、単価が呼び出しごとに 100K トークンの境界で変わり（トークンの合計に単価を掛けると不正確）、単価の改定で過去の額が変わらないようにするため。
+- 検出を論理削除しても行は残るので、費用の累計は減らない。AI判定をオフにしても行は消えない。
+- 判定済みの検出は再判定しない。プロンプトを変えてやり直したいときは該当行を手で消す（費用の記録も消えるので、消す前に `GET /ai_judge/runs` の値を控える）。
+- キーの誤り・レート制限・サーバーエラー・接続失敗のときは行を書かずに実行を止めるので、その検出は次回の対象に残る。
+
 ---
 
 ## JSONL → SQLite 同期アルゴリズム
@@ -243,6 +287,30 @@ JSONL の sync state を 0 にリセットする。`sync_camera_from_jsonl` が�
 ### count_inspection_flags(db_path, suspect_below) -> dict
 
 `coverage < suspect_below` の検査結果の件数を `{"unlabeled": 未削除・未ラベルの件数, "all": 全件数}` で返す。`all` は削除済み・ラベル付きの検出も含む。`GET /inspection/settings` の `suspect_count` に使う。
+
+### list_ai_unjudged(db_path, limit) -> list[dict]
+
+未削除（`deleted = 0`）で `detection_ai_judgements` に行が無い検出を、新しい順に `limit` 件返す。ラベル付きの検出も含む（検査の `list_uninspected` とは条件が違う）。各要素は `id` / `camera` / `composite_original_path` / `raw_json`。AI判定の開始時に1回呼ぶ。
+
+### count_ai_unjudged(db_path) -> int
+
+`list_ai_unjudged` と同じ条件の件数（上限なし）。`GET /ai_judge/status` の `pending` に使う。
+
+### save_ai_judgement(db_path, row)
+
+AI判定の1件を `INSERT OR IGNORE` で保存する。`row` はテーブルの全カラムを持つ dict。既存の行は上書きしない。
+
+### get_ai_judgements(db_path) -> dict
+
+`{detection_id: {status, label, confidence, reason, detail, input_tokens, output_tokens, cost_usd}}` を返す。`GET /detections` の `ai_judge` に使う（AI判定が無効のときは呼ばない）。
+
+### sum_ai_costs(db_path) -> dict
+
+累計 `{count, input_tokens, output_tokens, cost_usd}` を返す。論理削除した検出の分も含む。
+
+### list_ai_runs(db_path, limit=20) -> list[dict]
+
+`run_id` ごとに `count` / `ok` / `refused` / `failed` / `skipped` / `input_tokens` / `output_tokens` / `cost_usd` / `finished_at`（その実行で最後の `judged_at`）を、新しい順に返す。`GET /ai_judge/runs` に使う。
 
 ---
 

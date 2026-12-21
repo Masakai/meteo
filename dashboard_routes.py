@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from urllib.error import URLError
 from zoneinfo import ZoneInfo
 
+import dashboard_ai_judge
 import dashboard_camera_handlers as camera_handlers
 import dashboard_inspection
 from dashboard_config import CAMERAS, DETECTIONS_DIR, GO2RTC_API_URL, VERSION, get_detection_window
@@ -342,6 +343,10 @@ def _build_detections_payload():
         suspect_ids = detection_store.get_inspection_flags(
             db, dashboard_inspection.load_suspect_below(DETECTIONS_DIR)
         )
+        # 無効（トグルがオフ、またはキー未設定）のときは判定結果を読まず、一覧にも出さない
+        ai_judgements = (
+            detection_store.get_ai_judgements(db) if dashboard_ai_judge.is_active(DETECTIONS_DIR) else {}
+        )
         for row in rows:
             mp4_path = row.get("clip_path", "")
             composite_path = row.get("image_path", "")
@@ -368,6 +373,7 @@ def _build_detections_payload():
                     "label": _normalize_detection_label(row.get("label", "")),
                     "auto_suspect": row["id"] in suspect_ids,
                     "labeled": bool(str(row.get("label") or "").strip()),
+                    "ai_judge": ai_judgements.get(row["id"]),
                 }
             )
     except Exception:
@@ -405,6 +411,7 @@ def _build_detections_payload():
                             "label": "",
                             "auto_suspect": False,
                             "labeled": False,
+                            "ai_judge": None,
                             "source_type": "manual_recording",
                         }
                     )
@@ -761,12 +768,12 @@ def handle_detections_mtime(handler):
         mtime = db.stat().st_mtime if db.exists() else 0
     except OSError:
         mtime = 0
-    # しきい値の変更でも印が変わるので、開いている一覧に取り直させる
-    settings_file = Path(DETECTIONS_DIR) / dashboard_inspection.SETTINGS_FILE
-    try:
-        mtime = max(mtime, settings_file.stat().st_mtime)
-    except OSError:
-        pass
+    # しきい値・AI判定のオン/オフの変更でも一覧の表示が変わるので、開いている一覧に取り直させる
+    for settings_file in (dashboard_inspection.SETTINGS_FILE, dashboard_ai_judge.SETTINGS_FILE):
+        try:
+            mtime = max(mtime, (Path(DETECTIONS_DIR) / settings_file).stat().st_mtime)
+        except OSError:
+            pass
     handler.wfile.write(json.dumps({"mtime": mtime}).encode("utf-8"))
     return True
 
@@ -799,6 +806,16 @@ def handle_image(handler):
                     handler.path,
                     image_path.resolve(),
                 )
+                handler.send_response(404)
+                handler.end_headers()
+                return True
+            # runtime_settings/ には APIキー（ai_judge_key）やカメラ設定があるので配信しない。
+            # 大文字小文字を区別しない FS では Runtime_Settings や ſ（U+017F）でも同じディレクトリを指すので、
+            # 名前ではなく実体（inode）で比べる
+            first = detections_root / image_path.resolve().relative_to(detections_root).parts[0]
+            settings_dir = detections_root / "runtime_settings"
+            if first.exists() and settings_dir.exists() and os.path.samefile(first, settings_dir):
+                logger.warning("Image request for runtime settings refused: raw_path=%s", handler.path)
                 handler.send_response(404)
                 handler.end_headers()
                 return True
@@ -1171,6 +1188,94 @@ def handle_inspection_settings_post(handler):
     logger.info("inspection settings saved: suspect_below=%s", value)
     _refresh_detection_cache(force=True)
     return _send_inspection_settings(handler, value)
+
+
+def _send_json(handler, code, body):
+    handler.send_response(code)
+    handler.send_header("Content-type", "application/json")
+    handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(body).encode("utf-8"))
+    return True
+
+
+def handle_ai_judge_start(handler):
+    try:
+        db = _db_path()
+        detection_store.init_db(db)
+        started, reason, total, run_id = dashboard_ai_judge.start(db, DETECTIONS_DIR)
+        if started:
+            return _send_json(handler, 200, {"success": True, "started": True, "total": total, "run_id": run_id})
+        if reason == "disabled":
+            return _send_json(handler, 403, {"success": False, "started": False, "error": "ai judge disabled"})
+        return _send_json(
+            handler, 409, {"success": False, "started": False, "error": "ai judge already running", "total": total}
+        )
+    except Exception as e:
+        logger.exception("Failed to start ai judge")
+        return _send_json(handler, 500, {"success": False, "error": str(e)})
+
+
+def handle_ai_judge_status(handler):
+    db = _db_path()
+    detection_store.init_db(db)
+    return _send_json(handler, 200, dashboard_ai_judge.get_status(db, DETECTIONS_DIR))
+
+
+def _ai_judge_settings_body():
+    settings = dashboard_ai_judge.load_settings(DETECTIONS_DIR)
+    key = dashboard_ai_judge.load_api_key(DETECTIONS_DIR)
+    return {
+        "success": True,
+        "active": dashboard_ai_judge.is_active(DETECTIONS_DIR),
+        "enabled": settings["enabled"],
+        "api_key_set": key is not None,
+        "api_key_hint": dashboard_ai_judge.api_key_hint(key),
+        "max_per_run": settings["max_per_run"],
+        "default_max_per_run": dashboard_ai_judge.DEFAULT_MAX_PER_RUN,
+        "jpy_per_usd": settings["jpy_per_usd"],
+        "default_jpy_per_usd": dashboard_ai_judge.DEFAULT_JPY_PER_USD,
+        "model": dashboard_ai_judge.MODEL,
+        "price_usd_per_mtok": {
+            "input": dashboard_ai_judge.PRICE_INPUT,
+            "output": dashboard_ai_judge.PRICE_OUTPUT,
+            "input_over_100k": dashboard_ai_judge.PRICE_INPUT_OVER,
+            "output_over_100k": dashboard_ai_judge.PRICE_OUTPUT_OVER,
+        },
+    }
+
+
+def handle_ai_judge_settings_get(handler):
+    return _send_json(handler, 200, _ai_judge_settings_body())
+
+
+def handle_ai_judge_settings_post(handler):
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        payload = json.loads(handler.rfile.read(length).decode("utf-8"))
+        dashboard_ai_judge.save_settings(DETECTIONS_DIR, payload)
+    except ValueError as e:
+        # json.JSONDecodeError / UnicodeDecodeError も ValueError の派生。エラー文にキーの値は入らない
+        return _send_json(handler, 400, {"success": False, "error": str(e)})
+    changed = [name for name in ("enabled", "max_per_run", "jpy_per_usd") if name in payload]
+    if payload.get("clear_api_key") is True:
+        changed.append("api_key=cleared")
+    elif isinstance(payload.get("api_key"), str) and payload["api_key"].strip():
+        changed.append("api_key=set")
+    logger.info("ai judge settings saved: %s", ", ".join(changed) or "(no change)")
+    _refresh_detection_cache(force=True)
+    return _send_json(handler, 200, _ai_judge_settings_body())
+
+
+def handle_ai_judge_runs(handler):
+    db = _db_path()
+    detection_store.init_db(db)
+    return _send_json(handler, 200, {
+        "success": True,
+        "total": detection_store.sum_ai_costs(db),
+        "runs": detection_store.list_ai_runs(db),
+        "jpy_per_usd": dashboard_ai_judge.load_settings(DETECTIONS_DIR)["jpy_per_usd"],
+    })
 
 
 def handle_camera_snapshot(handler):

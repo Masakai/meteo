@@ -27,6 +27,16 @@ Licensed under the MIT License
 
 ## バージョン履歴
 
+### v3.22.0 - 検出画像の AI判定（Claude Haiku 5.5）
+
+- **新規エンドポイント**: `POST /ai_judge/start`。未削除で AI判定がまだの検出（ラベル付きを含む）の比較明合成画像を、ダッシュボード内のバックグラウンドスレッドで1件ずつ Claude Haiku 5.5 に判定させる。無効（トグルがオフ、またはAPIキー未設定）なら 403。
+- **新規エンドポイント**: `GET /ai_judge/status`。AI判定の進捗・今回の費用・累計の費用・未判定の件数を返す。
+- **新規エンドポイント**: `GET /ai_judge/settings` / `POST /ai_judge/settings`。オン/オフ・1回の上限件数・円換算レート・APIキーの取得と保存。キーの値は返さない。
+- **新規エンドポイント**: `GET /ai_judge/runs`。費用の累計と、実行ごとの集計を返す。
+- **拡張**: `GET /detections` の `recent[]` に `ai_judge`（AI判定の結果と費用。無効・未判定・手動録画は `null`）を追加。
+- **変更**: `GET /detections_mtime` は AI判定の設定ファイル（`runtime_settings/ai_judge.json`）の更新時刻も見る。
+- **変更（セキュリティ）**: `GET /image/...` は `DETECTIONS_DIR/runtime_settings/` 配下のファイルを返さない（404）。APIキーのファイルを読ませないため。
+
 ### v3.21.1 - 「流星」にした検出の印を隠す
 
 - **UI**: 「自動判定：流星でないかも」の印が付いた検出を「流星」にするとバッジを隠す。印付きで未ラベルの検出は、通常の日付表示でもラジオボタンを未選択で表示する。API の応答（`recent[].auto_suspect` など）は変更なし。
@@ -329,6 +339,11 @@ Licensed under the MIT License
 | `/inspection/status` | GET | 検査の進捗を取得 |
 | `/inspection/settings` | GET | 検査の判定しきい値を取得 |
 | `/inspection/settings` | POST | 検査の判定しきい値を保存 |
+| `/ai_judge/start` | POST | AI判定（Claude Haiku 5.5）を開始 |
+| `/ai_judge/status` | GET | AI判定の進捗と費用を取得 |
+| `/ai_judge/settings` | GET | AI判定の設定を取得（キーの値は返さない） |
+| `/ai_judge/settings` | POST | AI判定の設定・APIキーを保存 |
+| `/ai_judge/runs` | GET | AI判定の費用の累計と実行履歴を取得 |
 | `/changelog` | GET | CHANGELOG表示 |
 | `/stats` | GET | 夜別流星統計ページ（HTML） |
 | `/stats_data` | GET | 夜別流星統計データ取得（JSON） |
@@ -522,6 +537,16 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
       "label": "",
       "auto_suspect": true,
       "labeled": false,
+      "ai_judge": {
+        "status": "ok",
+        "label": "plane",
+        "confidence": 0.85,
+        "reason": "点滅による破線状の光跡が長く続いている",
+        "detail": "",
+        "input_tokens": 4612,
+        "output_tokens": 320,
+        "cost_usd": 0.0006212
+      },
       "source_type": ""
     },
     {
@@ -537,6 +562,7 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
       "label": "meteor",
       "auto_suspect": false,
       "labeled": true,
+      "ai_judge": null,
       "source_type": ""
     }
   ]
@@ -561,6 +587,7 @@ fetch('/detection_window?lat=35.6762&lon=139.6503')
 | `recent[].label` | string | 検出ラベル（v1.10.0+、未設定時は空文字） |
 | `recent[].auto_suspect` | boolean | 検査で「自動判定：流星でないかも」の印が付いた検出なら `true`。保存済みの `detection_inspections.coverage` が今のしきい値（`GET /inspection/settings` の `suspect_below`）未満なら `true`。`coverage` が NULL（判定不能・エラー）と手動録画は常に `false`。v3.21.0 から `suspect` 列は使わない |
 | `recent[].labeled` | boolean | DB の生の `label` が空でなければ `true`。`label` 項目は未ラベルを `detected` に丸めて返すため、未ラベルかどうかはこちらで判定する。手動録画は常に `false` |
+| `recent[].ai_judge` | object \| null | AI判定の結果（v3.22.0+）。AI判定が有効（トグルがオン かつ APIキー設定済み）で判定済みなら `{status, label, confidence, reason, detail, input_tokens, output_tokens, cost_usd}`。無効のとき・未判定・手動録画は `null`。`status` は `ok` / `refused` / `failed` / `skipped`、`label` は `meteor` / `plane` / `bird` / `contrail` / `other`（`ok` 以外は `null`）、`cost_usd` は保存時に確定したドル額。`reason` と `detail` はモデルや例外が作る文字列なので、表示側でエスケープする |
 | `recent[].source_type` | string | 手動録画エントリの場合 `"manual_recording"`、通常検出は空文字（v3.2.1+） |
 
 !!! note "備考"
@@ -590,7 +617,7 @@ fetch('/detections')
 
 ### GET /detections_mtime
 
-**説明**: `$DETECTIONS_DIR/detections.db` の更新時刻（UNIXエポック秒）を取得。v3.21.0 から、検査のしきい値の保存ファイル（`$DETECTIONS_DIR/runtime_settings/inspection.json`）の方が新しければその更新時刻を返す（しきい値の変更で印が変わるため、開いている一覧に取り直させる）
+**説明**: `$DETECTIONS_DIR/detections.db` の更新時刻（UNIXエポック秒）を取得。v3.21.0 から、検査のしきい値の保存ファイル（`$DETECTIONS_DIR/runtime_settings/inspection.json`）の方が新しければその更新時刻を返す（しきい値の変更で印が変わるため、開いている一覧に取り直させる）。v3.22.0 から、AI判定の設定ファイル（`$DETECTIONS_DIR/runtime_settings/ai_judge.json`）の更新時刻も比べる。`POST /ai_judge/settings` はキーだけの変更・削除でもこのファイルを書き直すので、オン/オフやキーの変更が開いている一覧に伝わる
 
 **レスポンス**:
 - Content-Type: `application/json`
@@ -705,6 +732,9 @@ setInterval(() => {
 
 **エラーレスポンス**:
 - Status: 404 Not Found
+
+!!! warning "runtime_settings/ は返さない（v3.22.0+）"
+    パスを解決した結果が `DETECTIONS_DIR/runtime_settings/` 配下（AIのAPIキー `ai_judge_key`、`ai_judge.json`、`inspection.json`、カメラ設定 `camera{i}.json`）なら 404 を返します。解決後のパスの先頭のディレクトリが `runtime_settings` と同じ実体か（`os.path.samefile`）で判定するので、`/image/./runtime_settings/...`・`/image/camera1/../runtime_settings/...`・シンボリックリンク経由のほか、大文字小文字を区別しないファイルシステム（macOS）での `Runtime_Settings` や `runtime_ſettings`（U+017F）のような書き方も 404 です。
 
 **使用例**:
 ```bash
@@ -1477,6 +1507,142 @@ curl -s http://localhost:8080/inspection/settings | jq
 ```bash
 curl -s -X POST -H 'Content-Type: application/json' -d '{"suspect_below": 0.45}' http://localhost:8080/inspection/settings | jq
 ```
+
+---
+
+### POST /ai_judge/start
+
+**説明**: AI判定を開始する（v3.22.0 から）。未削除（`deleted = 0`）で `detection_ai_judgements` に行が無い検出を、新しい順に最大 `max_per_run` 件（既定 50）、バックグラウンドのスレッド（`detection-ai-judge`）で1件ずつ Claude Haiku 5.5（`claude-haiku-5-5`）に判定させる。人がラベルを付けた検出も対象に含める（人のラベルと比べて精度を確かめるため）。結果は `detection_ai_judgements` に保存し、`detections.label` には書き込まない。
+
+- リクエストボディは読まない。送る画像は DB の `composite_original_path`（マーカーなしの比較明合成）だけから決め、`DETECTIONS_DIR` の外を指すパスは送らない。
+- 1件ごとに有効かどうかを読み直し、途中でオフにされた・キーを削除された場合は、処理中の1件を保存してから止まる（`aborted: "disabled"`）。
+- API の課金が発生する。費用は `GET /ai_judge/status` と `GET /ai_judge/runs` で確かめる。
+
+**レスポンス**:
+
+| 状況 | Status | ボディ |
+|---|---|---|
+| 開始した | 200 | `{"success": true, "started": true, "total": 50, "run_id": "2026-12-21T21:05:03"}` |
+| 対象 0 件（スレッドはすぐ終わる） | 200 | `{"success": true, "started": true, "total": 0, "run_id": "..."}` |
+| 無効（トグルがオフ、またはAPIキー未設定） | 403 | `{"success": false, "started": false, "error": "ai judge disabled"}` |
+| 実行中 | 409 | `{"success": false, "started": false, "error": "ai judge already running", "total": 50}` |
+| 例外 | 500 | `{"success": false, "error": "..."}` |
+
+**使用例**:
+```bash
+curl -s -X POST http://localhost:8080/ai_judge/start | jq
+```
+
+---
+
+### GET /ai_judge/status
+
+**説明**: AI判定の進捗と費用を返す（v3.22.0 から）。無効のときも 200 で返す（`active: false`）。`Cache-Control: no-store` 付き。
+
+**レスポンスボディ**:
+```json
+{
+  "running": false,
+  "run_id": "2026-12-21T21:05:03",
+  "total": 50, "done": 50, "ok": 47, "refused": 0, "failed": 1, "skipped": 2,
+  "run_input_tokens": 231000, "run_output_tokens": 18000, "run_cost_usd": 0.0321,
+  "aborted": null,
+  "started_at": "2026-12-21T21:05:03", "finished_at": "2026-12-21T21:09:40",
+  "active": true, "enabled": true, "api_key_set": true,
+  "pending": 812,
+  "total_cost_usd": 0.0321, "total_judged": 50,
+  "jpy_per_usd": 150
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `running` | boolean | AI判定のスレッドが動いているか |
+| `run_id` | string \| null | 直近の実行の開始時刻（ISO 8601、秒まで）。判定行の `run_id` と同じ値 |
+| `total` / `done` | integer | 直近の実行の対象件数と処理済みの件数 |
+| `ok` / `refused` / `failed` / `skipped` | integer | 直近の実行の状態ごとの件数 |
+| `run_input_tokens` / `run_output_tokens` / `run_cost_usd` | integer / integer / number | 直近の実行のトークン数と費用（ドル） |
+| `aborted` | string \| null | 直近の実行が途中で止まった理由。`authentication_error`（キーが無効）/ `permission_denied` / `rate_limit` / `api_error_<番号>`（400・413 以外の 4xx。402 はクレジット不足、404 はモデルを使えない）/ `server_error`（5xx・529）/ `connection_error`（接続失敗・タイムアウト）/ `disabled`（途中でオフ・キー削除）/ 想定外の例外（`"型: メッセージ"` の先頭200文字）。正常終了なら `null` |
+| `active` | boolean | AI判定が有効か（`enabled` かつ `api_key_set`）。画面の出し分けはこの値だけを見る |
+| `enabled` / `api_key_set` | boolean | トグルの値と、キーが設定済みか（設定画面の表示用） |
+| `pending` | integer | 今の時点で未削除・AI未判定の件数（ラベル付きを含む） |
+| `total_cost_usd` / `total_judged` | number / integer | 累計の費用（ドル）と判定行の件数（論理削除した検出の分も含む） |
+| `jpy_per_usd` | number | 円換算レート（表示用） |
+
+直近の実行の値はダッシュボードのメモリにあり、再起動すると 0 に戻る（保存済みの判定と費用は残る）。
+
+---
+
+### GET /ai_judge/settings
+
+**説明**: AI判定の設定を返す（v3.22.0 から）。APIキーの値は返さない。`Cache-Control: no-store` 付き。
+
+**レスポンスボディ**:
+```json
+{
+  "success": true, "active": false, "enabled": false,
+  "api_key_set": true, "api_key_hint": "…a1b2",
+  "max_per_run": 50, "default_max_per_run": 50,
+  "jpy_per_usd": 150, "default_jpy_per_usd": 150,
+  "model": "claude-haiku-5-5",
+  "price_usd_per_mtok": {"input": 0.1, "output": 0.5, "input_over_100k": 0.5, "output_over_100k": 2.5}
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `api_key_hint` | string | キーの末尾4文字（`…` 付き）。未設定なら空文字 |
+| `price_usd_per_mtok` | object | 100万トークンあたりの単価（ドル）。入力が 100K トークンを超える呼び出しは `*_over_100k` の単価 |
+
+---
+
+### POST /ai_judge/settings
+
+**説明**: AI判定の設定を部分更新する（v3.22.0 から）。成功時は `GET /ai_judge/settings` と同じ形を返す。すべての項目を先に検証し、1つでも不正なら何も保存しない。
+
+**リクエスト**（どの項目も省略可）:
+```json
+{"enabled": true, "max_per_run": 5, "jpy_per_usd": 150, "api_key": "sk-ant-...", "clear_api_key": false}
+```
+
+| 項目 | 受け付ける値 |
+|---|---|
+| `enabled` | `true` / `false` のみ（`"true"` などの文字列は 400） |
+| `max_per_run` | 1〜500 の整数（真偽値・小数・文字列は 400） |
+| `jpy_per_usd` | 1〜1000 の有限の数値 |
+| `api_key` | 前後の空白を除いて 20〜300 文字の、空白・制御文字を含まない ASCII 印字可能文字。空文字はキーを変えない |
+| `clear_api_key` | `true` でキーのファイルを消す（トグルの値は変えない）。`api_key` と同時には指定できない |
+
+- キーは `DETECTIONS_DIR/runtime_settings/ai_judge_key`（0600）、ほかは `runtime_settings/ai_judge.json`（0644）に保存する。キーだけの変更・削除でも `ai_judge.json` を書き直す。
+- エラー文とログにキーの値は入れない。ログには変更した項目名と、キーは `api_key=set` / `api_key=cleared` だけを出す。
+
+**レスポンス**:
+
+| 状況 | Status | ボディ |
+|---|---|---|
+| 保存した | 200 | `GET /ai_judge/settings` と同じ形 |
+| 値が不正・JSON でない | 400 | `{"success": false, "error": "max_per_run must be an integer between 1 and 500"}` など |
+
+---
+
+### GET /ai_judge/runs
+
+**説明**: AI判定の費用の累計と、実行（`run_id`）ごとの集計を新しい順に最大20件返す（v3.22.0 から）。無効のときも返す（オンに戻す前に費用を確かめられるように）。`Cache-Control: no-store` 付き。
+
+**レスポンスボディ**:
+```json
+{
+  "success": true,
+  "total": {"count": 50, "input_tokens": 231000, "output_tokens": 18000, "cost_usd": 0.0321},
+  "runs": [
+    {"run_id": "2026-12-21T21:05:03", "count": 50, "ok": 47, "refused": 0, "failed": 1, "skipped": 2,
+     "input_tokens": 231000, "output_tokens": 18000, "cost_usd": 0.0321, "finished_at": "2026-12-21T21:09:40"}
+  ],
+  "jpy_per_usd": 150
+}
+```
+
+`finished_at` はその実行で最後に保存した判定の時刻。
 
 ---
 

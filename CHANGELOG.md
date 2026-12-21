@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-12-21
+
+### Added
+- 検出画像を Claude Haiku 5.5 に判定させる「AI判定」を追加した（Anthropic API を直接呼び出す方式）。設定画面の「AI判定（Claude Haiku 5.5）」欄でオン/オフと API キーを設定する（既定はオフ。キー未設定ならオンでも無効）。未判定の検出をまとめて判定する一括判定ボタンと、累計・実行ごと・検出ごとの費用表示を追加した。設計・仕様・レビューは `documents/designs/2026-12-21-haiku-ai-judgement.md`、`documents/specs/2026-12-21-haiku-ai-judgement.md`、`documents/reviews/2026-12-21-haiku-ai-judgement.md`、`documents/reviews/2026-12-21-haiku-ai-judgement-2.md`。
+- API を追加した: `POST /ai_judge/start`、`GET /ai_judge/status`、`GET` / `POST /ai_judge/settings`、`GET /ai_judge/runs`。
+- 判定結果と費用を保存する `detection_ai_judgements` テーブルを追加した（`init_db` で作成）。
+- 依存に `anthropic>=2.23,<3` を追加した（`requirements.txt`、`requirements-docker.txt`）。
+
+### Security
+- `/image/...` で `detections/runtime_settings/` 配下（API キーの保存先）を、パスの書き方によらず `samefile` で実体を比べて 404 にするようにした。
+
+### Changed
+- 検出コアは変更していない。`requirements-docker.txt` はカメラと dashboard の両イメージで共通のため、反映には再ビルド（`./meteor-docker.sh rebuild`）が必要。AI判定を有効にすると dashboard コンテナから Anthropic API への外向き HTTPS 通信が発生する。
+
 ## [3.21.1] - 2026-12-14
 
 ### Changed

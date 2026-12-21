@@ -396,6 +396,26 @@ def create_app() -> Flask:
     def inspection_settings_post() -> Response:
         return _dispatch(routes.handle_inspection_settings_post, path="/inspection/settings")
 
+    @app.post("/ai_judge/start")
+    def ai_judge_start() -> Response:
+        return _dispatch(routes.handle_ai_judge_start, path="/ai_judge/start")
+
+    @app.get("/ai_judge/status")
+    def ai_judge_status() -> Response:
+        return _dispatch(routes.handle_ai_judge_status, path="/ai_judge/status")
+
+    @app.get("/ai_judge/settings")
+    def ai_judge_settings_get() -> Response:
+        return _dispatch(routes.handle_ai_judge_settings_get, path="/ai_judge/settings")
+
+    @app.post("/ai_judge/settings")
+    def ai_judge_settings_post() -> Response:
+        return _dispatch(routes.handle_ai_judge_settings_post, path="/ai_judge/settings")
+
+    @app.get("/ai_judge/runs")
+    def ai_judge_runs() -> Response:
+        return _dispatch(routes.handle_ai_judge_runs, path="/ai_judge/runs")
+
     @app.post("/bulk_delete_non_meteor/<path:camera_name>")
     def bulk_delete_non_meteor(camera_name: str) -> Response:
         encoded_name = quote(camera_name, safe="")

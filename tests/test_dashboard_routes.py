@@ -908,3 +908,255 @@ def test_handle_detections_mtime_follows_settings_file(monkeypatch, tmp_path):
     handler = _DummyHandler("/detections_mtime")
     dr.handle_detections_mtime(handler)
     assert json.loads(handler.wfile.getvalue())["mtime"] == 2000
+
+
+# --- AI判定 ---
+
+_AI_KEY = "sk-ant-test-" + "y" * 30 + "z9z9"
+
+
+def _ai_post(body):
+    handler = _DummyHandler("/ai_judge/settings", body=json.dumps(body).encode("utf-8"))
+    assert dr.handle_ai_judge_settings_post(handler) is True
+    return handler
+
+
+def _ai_setup_detections(tmp_path, sqlite_db, n=2):
+    cam_dir = tmp_path / "camera1"
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    raws = [{"timestamp": f"2026-02-07T2{i}:00:00", "confidence": 0.9} for i in range(n)]
+    (cam_dir / "detections.jsonl").write_text("".join(json.dumps(r) + "\n" for r in raws), encoding="utf-8")
+    detection_store.sync_camera_from_jsonl("camera1", cam_dir, sqlite_db, dr._normalize_detection_record)
+    ids = [dr._normalize_detection_record("camera1", cam_dir, r)["id"] for r in raws]
+    detection_store.save_ai_judgement(sqlite_db, {
+        "detection_id": ids[0], "run_id": "2026-02-08T00:00:00", "status": "ok", "label": "plane",
+        "confidence": 0.8, "reason": "<b>点線</b>", "detail": "", "model": "claude-haiku-5-5",
+        "prompt_version": "v1", "input_tokens": 4000, "output_tokens": 300, "cost_usd": 0.00055,
+        "judged_at": "2026-02-08T00:00:05",
+    })
+    return ids
+
+
+def _ai_judge_of(ids):
+    handler = _DummyHandler("/detections")
+    dr.handle_detections(handler)
+    recent = {d["id"]: d for d in json.loads(handler.wfile.getvalue().decode("utf-8"))["recent"]}
+    return [recent[i]["ai_judge"] for i in ids]
+
+
+def test_handle_ai_judge_start_started(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(dr.dashboard_ai_judge, "start",
+                        lambda db, d: calls.append((db, d)) or (True, None, 5, "2026-12-21T21:05:03"))
+    handler = _DummyHandler("/ai_judge/start")
+    assert dr.handle_ai_judge_start(handler) is True
+    assert handler.status == 200
+    assert "no-store" in handler.sent_headers["Cache-Control"]
+    assert json.loads(handler.wfile.getvalue()) == {
+        "success": True, "started": True, "total": 5, "run_id": "2026-12-21T21:05:03"}
+    assert calls == [(sqlite_db, str(tmp_path))]
+
+
+@pytest.mark.parametrize("settings", [{"enabled": False, "api_key": _AI_KEY}, {"enabled": True}])
+def test_handle_ai_judge_start_disabled_is_403(monkeypatch, tmp_path, sqlite_db, settings):
+    # トグルがオフでも、キー未設定でも同じ 403
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    dr.dashboard_ai_judge.save_settings(str(tmp_path), settings)
+    handler = _DummyHandler("/ai_judge/start")
+    dr.handle_ai_judge_start(handler)
+    assert handler.status == 403
+    assert json.loads(handler.wfile.getvalue()) == {
+        "success": False, "started": False, "error": "ai judge disabled"}
+
+
+def test_handle_ai_judge_start_running_and_error(monkeypatch, sqlite_db):
+    monkeypatch.setattr(dr.dashboard_ai_judge, "start", lambda db, d: (False, "running", 7, "r"))
+    handler = _DummyHandler("/ai_judge/start")
+    dr.handle_ai_judge_start(handler)
+    assert handler.status == 409
+    assert json.loads(handler.wfile.getvalue()) == {
+        "success": False, "started": False, "error": "ai judge already running", "total": 7}
+
+    def boom(db, d):
+        raise RuntimeError("db broken")
+    monkeypatch.setattr(dr.dashboard_ai_judge, "start", boom)
+    handler = _DummyHandler("/ai_judge/start")
+    dr.handle_ai_judge_start(handler)
+    assert handler.status == 500
+    assert json.loads(handler.wfile.getvalue()) == {"success": False, "error": "db broken"}
+
+
+def test_handle_ai_judge_status_inactive(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    _ai_setup_detections(tmp_path, sqlite_db)
+    _ai_post({"enabled": True})
+    handler = _DummyHandler("/ai_judge/status")
+    assert dr.handle_ai_judge_status(handler) is True
+    assert handler.status == 200
+    body = json.loads(handler.wfile.getvalue())
+    assert (body["active"], body["enabled"], body["api_key_set"]) == (False, True, False)
+    assert (body["pending"], body["total_judged"], body["jpy_per_usd"]) == (1, 1, 150)
+    assert body["total_cost_usd"] == pytest.approx(0.00055)
+    for key in ("running", "run_id", "total", "done", "ok", "refused", "failed", "skipped",
+                "run_input_tokens", "run_output_tokens", "run_cost_usd", "aborted", "started_at", "finished_at"):
+        assert key in body
+
+
+def test_handle_ai_judge_settings_get_hides_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    dr.dashboard_ai_judge.save_settings(str(tmp_path), {"api_key": _AI_KEY})
+    handler = _DummyHandler("/ai_judge/settings")
+    assert dr.handle_ai_judge_settings_get(handler) is True
+    raw = handler.wfile.getvalue().decode("utf-8")
+    assert _AI_KEY not in raw
+    assert json.loads(raw) == {
+        "success": True, "active": False, "enabled": False, "api_key_set": True, "api_key_hint": "…z9z9",
+        "max_per_run": 50, "default_max_per_run": 50, "jpy_per_usd": 150, "default_jpy_per_usd": 150,
+        "model": "claude-haiku-5-5",
+        "price_usd_per_mtok": {"input": 0.10, "output": 0.50, "input_over_100k": 0.50, "output_over_100k": 2.50},
+    }
+
+
+def test_handle_ai_judge_settings_post(monkeypatch, tmp_path, sqlite_db, caplog):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    with caplog.at_level("INFO", logger="dashboard_routes"):
+        handler = _ai_post({"enabled": True, "max_per_run": 5, "jpy_per_usd": 148.5, "api_key": _AI_KEY})
+    assert handler.status == 200
+    raw = handler.wfile.getvalue().decode("utf-8")
+    assert _AI_KEY not in raw
+    body = json.loads(raw)
+    assert (body["active"], body["max_per_run"], body["jpy_per_usd"], body["api_key_hint"]) == (True, 5, 148.5, "…z9z9")
+    assert "api_key=set" in caplog.text
+    assert _AI_KEY not in caplog.text
+    # 空文字のキーは変えない。clear_api_key で消える（トグルはオンのまま、active は false）
+    assert json.loads(_ai_post({"api_key": ""}).wfile.getvalue())["api_key_set"] is True
+    body = json.loads(_ai_post({"clear_api_key": True}).wfile.getvalue())
+    assert (body["api_key_set"], body["enabled"], body["active"]) == (False, True, False)
+
+
+@pytest.mark.parametrize("body", [
+    b'{"enabled": "true"}', b'{"max_per_run": 0}', b'{"jpy_per_usd": NaN}', b'{"api_key": "short"}',
+    b'[1]', b'not json', b'', b'\xff',
+])
+def test_handle_ai_judge_settings_post_rejects(monkeypatch, tmp_path, sqlite_db, body):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    handler = _DummyHandler("/ai_judge/settings", body=body)
+    dr.handle_ai_judge_settings_post(handler)
+    assert handler.status == 400
+    assert json.loads(handler.wfile.getvalue())["success"] is False
+    assert not (tmp_path / dr.dashboard_ai_judge.SETTINGS_FILE).exists()
+
+
+def test_handle_ai_judge_runs(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    _ai_setup_detections(tmp_path, sqlite_db)
+    handler = _DummyHandler("/ai_judge/runs")
+    assert dr.handle_ai_judge_runs(handler) is True
+    body = json.loads(handler.wfile.getvalue())
+    # オフでも返す
+    assert body["success"] is True and body["jpy_per_usd"] == 150
+    assert body["total"]["count"] == 1
+    assert [r["run_id"] for r in body["runs"]] == ["2026-02-08T00:00:00"]
+
+
+def test_handle_detections_ai_judge_follows_active(monkeypatch, tmp_path, sqlite_db):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    ids = _ai_setup_detections(tmp_path, sqlite_db)
+    assert _ai_judge_of(ids) == [None, None]
+    _ai_post({"enabled": True, "api_key": _AI_KEY})
+    judged, unjudged = _ai_judge_of(ids)
+    assert unjudged is None
+    assert judged == {"status": "ok", "label": "plane", "confidence": 0.8, "reason": "<b>点線</b>", "detail": "",
+                      "input_tokens": 4000, "output_tokens": 300, "cost_usd": 0.00055}
+    # キーを消すとトグルがオンでも出ない。入れ直すと戻る。オフでも行は消えない
+    _ai_post({"clear_api_key": True})
+    assert _ai_judge_of(ids) == [None, None]
+    _ai_post({"api_key": _AI_KEY})
+    assert _ai_judge_of(ids)[0]["label"] == "plane"
+    _ai_post({"enabled": False})
+    assert _ai_judge_of(ids) == [None, None]
+    _ai_post({"enabled": True})
+    assert _ai_judge_of(ids)[0]["label"] == "plane"
+
+
+def test_handle_detections_manual_recording_has_no_ai_judge(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    dr.dashboard_ai_judge.save_settings(str(tmp_path), {"enabled": True, "api_key": _AI_KEY})
+    manual_dir = tmp_path / "camera1" / "manual_recordings" / "camera1"
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    (manual_dir / "manual_camera1_20260319_213000_90s.mp4").write_bytes(b"mp4")
+    handler = _DummyHandler("/detections")
+    dr.handle_detections(handler)
+    assert json.loads(handler.wfile.getvalue().decode("utf-8"))["recent"][0]["ai_judge"] is None
+
+
+@pytest.mark.parametrize("body", [{"api_key": _AI_KEY}, {"clear_api_key": True}, {"enabled": True}])
+def test_handle_detections_mtime_follows_ai_judge_settings(monkeypatch, tmp_path, sqlite_db, body):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    db = tmp_path / "detections.db"
+    db.write_bytes(b"")
+    os.utime(db, (1000, 1000))
+    handler = _DummyHandler("/detections_mtime")
+    dr.handle_detections_mtime(handler)
+    assert json.loads(handler.wfile.getvalue())["mtime"] == 1000
+    _ai_post(body)
+    handler = _DummyHandler("/detections_mtime")
+    dr.handle_detections_mtime(handler)
+    assert json.loads(handler.wfile.getvalue())["mtime"] > 1000
+
+
+@pytest.mark.parametrize("path", [
+    "/image/runtime_settings/ai_judge_key",
+    "/image/runtime_settings/ai_judge.json",
+    "/image/./runtime_settings/ai_judge_key",
+    "/image/camera1/../runtime_settings/ai_judge_key",
+    "/image/camera1/%2E%2E/runtime_settings/ai_judge_key",
+    "/image/runtime_settings/camera1.json",
+    # 大文字小文字を区別しない FS（macOS）で同じディレクトリを指す書き方。区別する FS ではファイルが無く 404
+    "/image/Runtime_Settings/ai_judge_key",
+    "/image/RUNTIME_SETTINGS/ai_judge_key",
+    "/image/runtime_%C5%BFettings/ai_judge_key",
+    # シンボリックリンクで runtime_settings を指す
+    "/image/camera1/link/ai_judge_key",
+    "/image/camera1/k.jpg",
+])
+def test_handle_image_refuses_runtime_settings(monkeypatch, tmp_path, path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    (tmp_path / "camera1").mkdir()
+    dr.dashboard_ai_judge.save_settings(str(tmp_path), {"api_key": _AI_KEY})
+    (tmp_path / "runtime_settings" / "camera1.json").write_text("{}", encoding="utf-8")
+    os.symlink("../runtime_settings", tmp_path / "camera1" / "link")
+    os.symlink("../runtime_settings/ai_judge_key", tmp_path / "camera1" / "k.jpg")
+    handler = _DummyHandler(path)
+    assert dr.handle_image(handler) is True
+    assert handler.status == 404
+    assert handler.wfile.getvalue() == b""
+
+
+def test_handle_image_refuses_runtime_settings_by_identity(monkeypatch, tmp_path):
+    # runtime_settings 自体が別名のディレクトリへのリンクでも、名前に依らず実体で判定する
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    (tmp_path / "real_settings").mkdir()
+    (tmp_path / "real_settings" / "ai_judge_key").write_text(_AI_KEY, encoding="utf-8")
+    os.symlink("real_settings", tmp_path / "runtime_settings")
+    handler = _DummyHandler("/image/real_settings/ai_judge_key")
+    assert dr.handle_image(handler) is True
+    assert handler.status == 404
+    assert handler.wfile.getvalue() == b""
+    # runtime_settings があっても、ほかのディレクトリの画像は返す
+    (tmp_path / "camera1").mkdir()
+    (tmp_path / "camera1" / "a.jpg").write_bytes(b"jpeg")
+    handler = _DummyHandler("/image/camera1/a.jpg")
+    dr.handle_image(handler)
+    assert (handler.status, handler.wfile.getvalue()) == (200, b"jpeg")
+
+
+def test_handle_image_serves_normal_image(monkeypatch, tmp_path):
+    monkeypatch.setattr(dr, "DETECTIONS_DIR", str(tmp_path))
+    (tmp_path / "camera1").mkdir()
+    (tmp_path / "camera1" / "a.jpg").write_bytes(b"jpeg")
+    handler = _DummyHandler("/image/camera1/a.jpg")
+    dr.handle_image(handler)
+    assert handler.status == 200
+    assert handler.wfile.getvalue() == b"jpeg"

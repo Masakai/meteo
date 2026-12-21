@@ -49,6 +49,22 @@ CREATE TABLE IF NOT EXISTS detection_inspections (
     algo_version  TEXT NOT NULL,
     inspected_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS detection_ai_judgements (
+    detection_id   TEXT PRIMARY KEY,
+    run_id         TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    label          TEXT,
+    confidence     REAL,
+    reason         TEXT DEFAULT '',
+    detail         TEXT DEFAULT '',
+    model          TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cost_usd       REAL NOT NULL DEFAULT 0,
+    judged_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_judge_run ON detection_ai_judgements(run_id);
 """
 
 
@@ -401,3 +417,85 @@ def count_inspection_flags(db_path: str, suspect_below: float) -> dict:
         (suspect_below,),
     ).fetchone()
     return {"unlabeled": row[1], "all": row[0]}
+
+
+# AI判定はラベル付きの検出も対象にする（人のラベルと比べて精度を確かめるため）。検査の条件とは別に書く
+_AI_UNJUDGED_WHERE = """
+    FROM detections d
+    LEFT JOIN detection_ai_judgements j ON j.detection_id = d.id
+    WHERE d.deleted = 0 AND j.detection_id IS NULL
+"""
+
+
+def list_ai_unjudged(db_path: str, limit: int) -> list:
+    """未削除でAI判定の無い検出を新しい順に limit 件返す。"""
+    conn = _get_conn(db_path)
+    rows = conn.execute(
+        "SELECT d.id, d.camera, d.composite_original_path, d.raw_json" + _AI_UNJUDGED_WHERE
+        + "ORDER BY d.timestamp DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def count_ai_unjudged(db_path: str) -> int:
+    """list_ai_unjudged と同じ条件の件数を返す。"""
+    conn = _get_conn(db_path)
+    return conn.execute("SELECT COUNT(*)" + _AI_UNJUDGED_WHERE).fetchone()[0]
+
+
+_AI_JUDGEMENT_COLUMNS = (
+    "detection_id", "run_id", "status", "label", "confidence", "reason", "detail",
+    "model", "prompt_version", "input_tokens", "output_tokens", "cost_usd", "judged_at",
+)
+
+
+def save_ai_judgement(db_path: str, row: dict) -> None:
+    """AI判定の結果を保存する。既存の行は上書きしない（費用の記録を残すため）。label 列には触れない。"""
+    conn = _get_conn(db_path)
+    conn.execute(
+        f"INSERT OR IGNORE INTO detection_ai_judgements ({', '.join(_AI_JUDGEMENT_COLUMNS)})"
+        f" VALUES ({', '.join('?' * len(_AI_JUDGEMENT_COLUMNS))})",
+        tuple(row[c] for c in _AI_JUDGEMENT_COLUMNS),
+    )
+    conn.commit()
+
+
+def get_ai_judgements(db_path: str) -> dict:
+    """{detection_id: 判定の要約} を返す。"""
+    conn = _get_conn(db_path)
+    rows = conn.execute(
+        "SELECT detection_id, status, label, confidence, reason, detail, input_tokens, output_tokens, cost_usd"
+        " FROM detection_ai_judgements"
+    ).fetchall()
+    return {row["detection_id"]: {k: row[k] for k in row.keys() if k != "detection_id"} for row in rows}
+
+
+def sum_ai_costs(db_path: str) -> dict:
+    """AI判定の累計（件数・トークン・ドル）を返す。論理削除した検出の分も含む。"""
+    conn = _get_conn(db_path)
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
+        " COALESCE(SUM(cost_usd), 0) FROM detection_ai_judgements"
+    ).fetchone()
+    return {"count": row[0], "input_tokens": row[1], "output_tokens": row[2], "cost_usd": row[3]}
+
+
+def list_ai_runs(db_path: str, limit: int = 20) -> list:
+    """実行（run_id）ごとの件数・トークン・ドルを新しい順に返す。"""
+    conn = _get_conn(db_path)
+    rows = conn.execute(
+        """
+        SELECT run_id, COUNT(*) AS count,
+               SUM(status = 'ok') AS ok, SUM(status = 'refused') AS refused,
+               SUM(status = 'failed') AS failed, SUM(status = 'skipped') AS skipped,
+               SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+               SUM(cost_usd) AS cost_usd, MAX(judged_at) AS finished_at
+        FROM detection_ai_judgements
+        GROUP BY run_id
+        ORDER BY run_id DESC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [dict(row) for row in rows]
