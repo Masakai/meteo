@@ -194,27 +194,37 @@ def test_render_dashboard_includes_inspection_ui():
     assert "selectedDetectionIds.clear()" in exit_
     assert "selectedDetectionIds.delete(`${camera}::${id}`)" in html
     assert "d.auto_suspect && !d.labeled" in html
-    assert "d.auto_suspect && !d.labeled ? '' : normalizedLabel" in html
-    # 人が「流星」にした検出はバッジを隠す（描画時とラベル更新時）
-    assert "const suspectBadgeHidden = d.labeled && normalizedLabel === 'detected';" in html
+    # 未ラベルはどちらのラジオも選ばない（未確定）
+    assert "const radioLabel = d.labeled ? normalizedLabel : '';" in html
+    # ラベルを付けた検出はバッジもAI判定の枠も出さない（描画時とラベル更新時）
+    assert "const aiJudgeBox = d.ai_judge && !d.labeled ? renderAiJudgeBox(d.ai_judge) : '';" in html
     update = html.split("function updateDetectionLabel(", 1)[1].split("function renderSelectedDetections()", 1)[0]
-    assert "badgeEl.style.display = normalized === 'detected' ? 'none' : '';" in update
+    assert "querySelectorAll('.auto-suspect-badge, .ai-judge-box').forEach((el) => el.remove())" in update
+    # 「それ以外」は選択に入れ、「流星」は外す
+    assert "const checked = normalized === 'post_detected';" in update
+    assert "toggleSelectItem(cb.dataset.key, checked);" in update
     # 検査結果だけが変わった再取得でも一覧を描き直す（外すと完了後にバッジが出ない）
     assert "|${d.auto_suspect ? 1 : 0}|${d.labeled ? 1 : 0}`" in html
     render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]
     assert "selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)))" in render
-    delete = html.split("async function deleteSelected()", 1)[1].split("function bulkDeleteNonMeteor", 1)[0]
+    delete = html.split("async function deleteSelected()", 1)[1].split("function setDetectionLabelSelection", 1)[0]
     assert ".detection-select-cb:checked" in delete
     assert "検査が途中で止まりました" in html
 
 
-def test_render_dashboard_bulk_delete_sends_selected_date():
+def test_render_dashboard_delete_only_by_selection():
     html = render_dashboard_html(
         cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
         version="0.0.0",
         server_start_time=0.0,
     )
-    assert "/bulk_delete_non_meteor/${encodeURIComponent(camera)}?date=${encodeURIComponent(targetDate)}" in html
+    # 検出の削除は「選択した n 件を削除」だけで行う（検出ごとの削除・それ以外の一括削除は出さない）
+    assert "function deleteDetection(" not in html
+    assert "bulkDeleteNonMeteor" not in html
+    assert "それ以外を一括削除" not in html
+    assert 'onclick="deleteSelected()"' in html
+    # 手動録画の削除ボタンは残す
+    assert "deleteManualRecording(" in html
 
 
 def test_render_dashboard_prunes_selection_to_visible_detections():

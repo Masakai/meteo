@@ -1501,24 +1501,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             justify-content: space-between;
             align-items: center;
         }}
-        .bulk-delete-btn {{
-            background: #ff6b6b;
-            border: 1px solid #ff4444;
-            color: white;
-            padding: 5px 10px;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 0.75em;
-            transition: background 0.2s;
-            white-space: nowrap;
-        }}
-        .bulk-delete-btn:hover {{
-            background: #ff4444;
-        }}
-        .bulk-delete-btn:disabled {{
-            opacity: 0.6;
-            cursor: wait;
-        }}
 
         .select-all-btn {{
             background: #f0f7fc;
@@ -3252,31 +3234,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             }}
         }});
 
-        // 検出削除関数
-        function deleteDetection(camera, id, time, event) {{
-            event.stopPropagation(); // 画像表示イベントを防止
-
-            if (!confirm(`この検出を削除しますか?\n${{time}} - ${{camera}}`)) {{
-                return;
-            }}
-
-            fetch(`/detection/${{encodeURIComponent(camera)}}/${{encodeURIComponent(id)}}`, {{
-                method: 'DELETE'
-            }})
-            .then(r => r.json())
-            .then(data => {{
-                if (data.success) {{
-                    // 検出リストを即座に更新
-                    updateDetections();
-                }} else {{
-                    alert('削除に失敗しました: ' + (data.error || '不明なエラー'));
-                }}
-            }})
-            .catch(err => {{
-                alert('削除に失敗しました: ' + err.message);
-            }});
-        }}
-
         function deleteManualRecording(path, time, event) {{
             event.stopPropagation();
 
@@ -3399,41 +3356,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             updateDetections();
         }}
 
-        // それ以外を一括削除
-        // 表示中の日付（selectedDetectionDate）の「それ以外」だけを削除する
-        function bulkDeleteNonMeteor(camera, event) {{
-            event.stopPropagation();
-
-            const targetDate = selectedDetectionDate;
-            if (!targetDate) return;
-            if (!confirm(`${{camera}}の${{dateLabel(targetDate)}}の「それ以外」をすべて削除しますか?\n\nこの操作は取り消せません。`)) {{
-                return;
-            }}
-
-            const btn = event.target;
-            btn.disabled = true;
-            btn.textContent = '削除中...';
-
-            fetch(`/bulk_delete_non_meteor/${{encodeURIComponent(camera)}}?date=${{encodeURIComponent(targetDate)}}`, {{
-                method: 'POST'
-            }})
-            .then(r => r.json())
-            .then(data => {{
-                if (data.success) {{
-                    updateDetections();
-                }} else {{
-                    alert('一括削除に失敗しました: ' + (data.error || '不明なエラー'));
-                }}
-            }})
-            .catch(err => {{
-                alert('一括削除に失敗しました: ' + err.message);
-            }})
-            .finally(() => {{
-                btn.disabled = false;
-                btn.textContent = 'それ以外を一括削除';
-            }});
-        }}
-
         function setDetectionLabelSelection(groupEl, label) {{
             const normalized = label === 'post_detected' ? 'post_detected' : 'detected';
             groupEl.dataset.label = normalized;
@@ -3442,49 +3364,12 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             }});
         }}
 
-        function updateBulkDeleteButton(camera) {{
-            const groupEl = document.querySelector('.detection-group-title span');
-            if (!groupEl) return;
-
-            const detectionGroups = document.querySelectorAll('.detection-group');
-            for (const group of detectionGroups) {{
-                const titleSpan = group.querySelector('.detection-group-title span');
-                if (titleSpan && titleSpan.textContent === camera) {{
-                    const items = group.querySelectorAll('.detection-item');
-                    let nonMeteorCount = 0;
-                    items.forEach(item => {{
-                        const labelRadios = item.querySelector('.label-radios');
-                        if (labelRadios && labelRadios.dataset.label === 'post_detected') {{
-                            nonMeteorCount++;
-                        }}
-                    }});
-
-                    const existingBtn = group.querySelector('.bulk-delete-btn');
-                    if (existingBtn) {{
-                        existingBtn.remove();
-                    }}
-
-                    if (nonMeteorCount > 0) {{
-                        const newBtn = document.createElement('button');
-                        newBtn.className = 'bulk-delete-btn';
-                        newBtn.textContent = `それ以外を一括削除 (${{nonMeteorCount}}件)`;
-                        newBtn.onclick = (event) => bulkDeleteNonMeteor(camera, event);
-                        group.querySelector('.detection-group-title').appendChild(newBtn);
-                    }}
-                    break;
-                }}
-            }}
-        }}
-
         function updateDetectionLabel(camera, id, label, radioEl) {{
             const groupEl = radioEl.closest('.label-radios');
             if (!groupEl) return;
             const normalized = label === 'post_detected' ? 'post_detected' : 'detected';
             const previous = groupEl.dataset.label ?? '';
             setDetectionLabelSelection(groupEl, normalized);
-            const manageEl = groupEl.closest('.detection-manage-actions');
-            const deleteBtn = manageEl ? manageEl.querySelector('.delete-btn') : null;
-            if (deleteBtn) deleteBtn.style.display = normalized === 'detected' ? 'none' : '';
             fetch('/detection_label', {{
                 method: 'POST',
                 headers: {{
@@ -3498,10 +3383,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     throw new Error(data.error || 'update failed');
                 }}
                 setDetectionLabelSelection(groupEl, normalized);
-                updateBulkDeleteButton(camera);
                 const itemEl = groupEl.closest('.detection-item');
-                const badgeEl = itemEl ? itemEl.querySelector('.auto-suspect-badge') : null;
-                if (badgeEl) badgeEl.style.display = normalized === 'detected' ? 'none' : '';
+                // ラベルを付けたら、検査のバッジとAI判定の枠を消す
+                itemEl?.querySelectorAll('.auto-suspect-badge, .ai-judge-box').forEach((el) => el.remove());
                 lastDetectionsKey = '';
                 const rec = detectionRecords.find((r) => r.camera === camera && r.id === id);
                 if (rec) {{
@@ -3514,6 +3398,15 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     selectedDetectionIds.delete(`${{camera}}::${{id}}`);
                     renderSelectedDetections();
                     updateSelectDeleteButton();
+                }} else {{
+                    // 「それ以外」は削除の候補として選択に入れ、「流星」は選択から外す（削除は「選択した n 件を削除」で行う）
+                    const cb = itemEl?.querySelector('.detection-select-cb');
+                    const checked = normalized === 'post_detected';
+                    if (cb && cb.checked !== checked) {{
+                        cb.checked = checked;
+                        toggleSelectItem(cb.dataset.key, checked);
+                        itemEl.classList.toggle('sel-selected', checked);
+                    }}
                 }}
             }})
             .catch((err) => {{
@@ -3525,7 +3418,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     groupEl.dataset.label = '';
                     groupEl.querySelectorAll('input[type="radio"]').forEach((radio) => {{ radio.checked = false; }});
                 }}
-                if (deleteBtn) deleteBtn.style.display = previous === 'post_detected' ? '' : 'none';
             }});
         }}
 
@@ -3735,21 +3627,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 return;
             }}
 
-            const cameraNonMeteorCount = {{}};
-            const cameraLabels = {{}};
-            dateItems.forEach((d) => {{
-                if (d.label === 'post_detected') {{
-                    cameraNonMeteorCount[d.camera] = (cameraNonMeteorCount[d.camera] || 0) + 1;
-                }}
-                cameraLabels[d.camera] = d.camera_display || d.camera;
-            }});
-
-            const bulkDeleteButtons = suspectMode ? '' : Object.keys(cameraNonMeteorCount)
-                .filter((camera) => cameraNonMeteorCount[camera] > 0)
-                .map((camera) =>
-                    `<button class="bulk-delete-btn" onclick="bulkDeleteNonMeteor('${{camera}}', event)">${{cameraLabels[camera] || camera}}: それ以外を一括削除 (${{cameraNonMeteorCount[camera]}}件)</button>`
-                ).join('');
-
             const items = dateItems.map((d, idx) => {{
                 const cameraKey = d.camera;
                 const cameraLabel = d.camera_display || d.camera;
@@ -3760,12 +3637,11 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     ? `<img class="detection-thumb" src="/image/${{encodeURI(d.image)}}" alt="${{cameraLabel}}" loading="lazy" onclick="showImage('${{d.image}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">`
                     : '';
                 const normalizedLabel = d.label === 'post_detected' ? 'post_detected' : 'detected';
-                // 印付きの未ラベルはどちらも未選択で出し、「流星」を押して記録できるようにする（通常表示でも同じ）
-                const radioLabel = d.auto_suspect && !d.labeled ? '' : normalizedLabel;
-                // 人が「流星」にした検出はバッジを出さない（「それ以外」・未ラベルは出す）
-                const suspectBadgeHidden = d.labeled && normalizedLabel === 'detected';
-                const suspectBadge = d.auto_suspect ? `<div class="auto-suspect-badge"${{suspectBadgeHidden ? ' style="display:none"' : ''}}>自動判定：流星でないかも</div>` : '';
-                const aiJudgeBox = d.ai_judge ? renderAiJudgeBox(d.ai_judge) : '';
+                // 未ラベルは未確定として、どちらも未選択で出す
+                const radioLabel = d.labeled ? normalizedLabel : '';
+                // 人がラベルを付けた検出は、検査のバッジもAI判定の枠も出さない
+                const suspectBadge = d.auto_suspect && !d.labeled ? '<div class="auto-suspect-badge">自動判定：流星でないかも</div>' : '';
+                const aiJudgeBox = d.ai_judge && !d.labeled ? renderAiJudgeBox(d.ai_judge) : '';
                 const radioName = `label-${{cameraKey}}-${{d.id || d.time}}-${{idx}}`.replace(/[^a-zA-Z0-9_-]/g, '_');
                 const videoAction = d.mp4
                     ? `<span class="detection-link" onclick="showVideo('${{d.mp4}}', '${{d.time}}', '${{cameraLabel}}', '${{d.confidence}}')">${{isManualRecording ? 'プレビュー' : 'VIDEO'}}</span>`
@@ -3795,7 +3671,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                                         <span>それ以外</span>
                                     </label>
                                 </div>
-                                <button class="delete-btn" style="${{normalizedLabel === 'detected' ? 'display:none' : ''}}" onclick="deleteDetection('${{cameraKey}}', '${{d.id}}', '${{d.time}}', event)">削除</button>
                             </div>
                 `;
                 const cbHtml = `<input type="checkbox" class="detection-select-cb" data-key="${{selKey}}" data-camera="${{d.camera.replace(/"/g, '&quot;')}}" data-time="${{d.time.replace(/"/g, '&quot;')}}" ${{isSelected ? 'checked' : ''}}
@@ -3832,7 +3707,6 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items:center;">
                             <button class="select-all-btn" onclick="selectAll()">全選択 / 全解除</button>
                             <button class="select-delete-btn" id="select-delete-btn" onclick="deleteSelected()" disabled>選択した 0 件を削除</button>
-                            ${{bulkDeleteButtons}}
                         </div>
                     </div>
                     <div class="detection-group-grid">

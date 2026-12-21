@@ -158,7 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_judge_run ON detection_ai_judgements(run_id);
 | `reason` | 判定の根拠（モデルが書いた日本語。先頭200文字） |
 | `detail` | 失敗・スキップの理由。`refusal` / `max_tokens` / `invalid_output`（応答の本文が無い、または JSON が型に合わない）/ `<例外の型> <ステータス>: <API のメッセージ>`（400・413） / `image_missing` / `bad_path`（`DETECTIONS_DIR` の外を指すパス）/ `unsupported_type`（jpg・png 以外）/ `image_too_large`（base64 で 10MB 超） |
 | `model` | 応答の `model`。`skipped` などAPIを呼ばなかった行は定数のモデル ID |
-| `prompt_version` | プロンプトの版（`dashboard_ai_judge.PROMPT_VERSION`。現在は `v1`） |
+| `prompt_version` | プロンプトの版（`dashboard_ai_judge.PROMPT_VERSION`。現在は `v2`。v2 で、雲越しの流星の不規則な途切れと航行灯の規則的な点滅を見分ける記述を加えた） |
 | `input_tokens` / `output_tokens` | 応答の `usage` のトークン数。API を呼ばなかった行（`skipped`）と、API がリクエストを受け付けなかった行（400・413）は 0。`refusal`・`max_tokens`・`invalid_output` は応答の usage を入れる |
 | `cost_usd` | 保存時に確定したドル額。入力が 100K トークン以下なら 入力 $0.10 / 出力 $0.50 per 1M、超えると $0.50 / $2.50 |
 | `judged_at` | 判定日時（ISO 8601、ローカル時刻、秒まで） |
