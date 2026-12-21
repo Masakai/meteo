@@ -201,8 +201,8 @@ def test_render_dashboard_includes_inspection_ui():
     update = html.split("function updateDetectionLabel(", 1)[1].split("function renderSelectedDetections()", 1)[0]
     assert "querySelectorAll('.auto-suspect-badge, .ai-judge-box').forEach((el) => el.remove())" in update
     # 「それ以外」は選択に入れ、「流星」は外す
-    assert "const checked = normalized === 'post_detected';" in update
-    assert "toggleSelectItem(cb.dataset.key, checked);" in update
+    assert "selectedDetectionIds.add(key);" in update
+    assert "selectedDetectionIds.delete(key);" in update
     # 検査結果だけが変わった再取得でも一覧を描き直す（外すと完了後にバッジが出ない）
     assert "|${d.auto_suspect ? 1 : 0}|${d.labeled ? 1 : 0}`" in html
     render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]
@@ -236,3 +236,47 @@ def test_render_dashboard_prunes_selection_to_visible_detections():
     render = html.split("function renderSelectedDetections()", 1)[1].split("function syncSelectedDetectionDate", 1)[0]
     # 通常表示でも印付き一覧でも、画面に出ていない検出を選択から外す
     assert "selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => shownKeys.has(key)))" in render
+
+
+def test_render_dashboard_month_view_and_label_filter():
+    html = render_dashboard_html(
+        cameras=[{"name": "cam1", "url": "http://localhost:8081"}],
+        version="0.0.0",
+        server_start_time=0.0,
+    )
+    # 日／月の切替と、ラベルの絞り込み
+    assert 'id="detection-unit-switch"' in html
+    assert 'data-unit="month"' in html
+    assert 'id="detection-label-filter"' in html
+    for value in ("all", "detected", "post_detected", "unlabeled"):
+        assert f'data-filter="{value}"' in html
+    # 月表示では日付を押すとその月（YYYY-MM）を選ぶ
+    assert "selectedDetectionDate = detectionViewUnit === 'month' ? dateStr.slice(0, 7) : dateStr;" in html
+    # 一覧は日付（または月）とラベルの両方で絞る
+    assert "d.time.startsWith(selectedDetectionDate) && matchesLabelFilter(d)" in html
+    # 未ラベルは人のラベルが無いもの、流星・それ以外はラベル付きのものだけ
+    assert "if (detectionLabelFilter === 'unlabeled') return !d.labeled;" in html
+    assert "return d.labeled && d.label === detectionLabelFilter;" in html
+    # 手動録画はラベルが無いので、「すべて」以外では出さない
+    assert "if (d.source_type === 'manual_recording') return false;" in html
+    # 日／月を切り替えたら、表示期間の中の日付・月に合わせる
+    unit = html.split("#detection-unit-switch .range-btn').forEach((btn)", 1)[1].split("#detection-label-filter", 1)[0]
+    assert "selectedDetectionDate = selectedDetectionDate.slice(0, 7);" in unit
+    assert "syncSelectedDetectionDate();" in unit
+    assert "syncSelectedDateToCalendarRange();" in unit
+    update = html.split("function updateDetectionLabel(", 1)[1].split("function renderSelectedDetections()", 1)[0]
+    # ラベルを付け替えて条件から外れた検出は、すぐ一覧から外す
+    assert "const staysShown = !rec || matchesLabelFilter(rec);" in update
+    assert "if (!staysShown) renderSelectedDetections();" in update
+    # ラベルの自動選択は本人だけ（同時刻の組の相手を巻き込まない）、今の画面のチェックボックスで判断する
+    label_select = update.split("if (suspectMode) {", 1)[1]
+    assert "toggleSelectItem(key, true)" not in label_select
+    assert "if (normalized === 'post_detected' && cbNow && staysShown) {" in label_select
+    assert "cbNow.checked = true;" in label_select
+    # 「流星」にした・一覧から外れる検出は、同時刻の組ごと選択から外す
+    assert "toggleSelectItem(key, false);" in label_select
+    assert "cbNow.checked = false;" in label_select
+    # 削除は、どのモードでも画面でチェックの付いた検出だけ
+    delete = html.split("async function deleteSelected()", 1)[1].split("function setDetectionLabelSelection", 1)[0]
+    assert "if (suspectMode)" not in delete.split(".detection-select-cb:checked", 1)[0]
+    assert "selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => checkedKeys.has(key)));" in delete

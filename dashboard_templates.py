@@ -698,6 +698,18 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 <select id="detection-year-select"></select>
             </label>
         </div>
+        <div class="detection-calendar-toolbar">
+            <div class="detection-range-switch" id="detection-unit-switch">
+                <button type="button" class="range-btn active" data-unit="day">日</button>
+                <button type="button" class="range-btn" data-unit="month">月</button>
+            </div>
+            <div class="detection-range-switch" id="detection-label-filter">
+                <button type="button" class="range-btn active" data-filter="all">すべて</button>
+                <button type="button" class="range-btn" data-filter="detected">流星</button>
+                <button type="button" class="range-btn" data-filter="post_detected">それ以外</button>
+                <button type="button" class="range-btn" data-filter="unlabeled">未ラベル</button>
+            </div>
+        </div>
         <div class="calendar-summary" id="calendar-summary">読み込み中...</div>
         <div class="calendar-grid" id="detection-calendar-grid"></div>
         <h4 class="selected-date-title" id="selected-date-title">日付を選択してください</h4>
@@ -1389,6 +1401,10 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             font-weight: bold;
             margin-bottom: 10px;
             text-align: center;
+        }}
+        .calendar-month.selected {{
+            border-color: #1a8fc4;
+            background: #e8f4fb;
         }}
         .calendar-weekdays,
         .calendar-days {{
@@ -3312,11 +3328,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         async function deleteSelected() {{
-            if (suspectMode) {{
-                // 印付き一覧では、画面でチェックの付いた検出だけを消す
-                const checkedKeys = new Set([...document.querySelectorAll('.detection-select-cb:checked')].map((cb) => cb.dataset.key));
-                selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => checkedKeys.has(key)));
-            }}
+            // 画面でチェックの付いた検出だけを消す（画面にない検出が選択に残っていても消さない）
+            const checkedKeys = new Set([...document.querySelectorAll('.detection-select-cb:checked')].map((cb) => cb.dataset.key));
+            selectedDetectionIds = new Set([...selectedDetectionIds].filter((key) => checkedKeys.has(key)));
             const n = selectedDetectionIds.size;
             if (n === 0) return;
             if (!confirm(`選択した ${{n}} 件を削除しますか?\n\nこの操作は取り消せません。`)) return;
@@ -3400,13 +3414,26 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                     updateSelectDeleteButton();
                 }} else {{
                     // 「それ以外」は削除の候補として選択に入れ、「流星」は選択から外す（削除は「選択した n 件を削除」で行う）
-                    const cb = itemEl?.querySelector('.detection-select-cb');
-                    const checked = normalized === 'post_detected';
-                    if (cb && cb.checked !== checked) {{
-                        cb.checked = checked;
-                        toggleSelectItem(cb.dataset.key, checked);
-                        itemEl.classList.toggle('sel-selected', checked);
+                    // 応答を待つ間に一覧が描き直されていてもよいように、今の画面からチェックボックスを探す
+                    const key = `${{camera}}::${{id}}`;
+                    const cbNow = document.querySelector(`.detection-select-cb[data-key="${{CSS.escape(key)}}"]`);
+                    const staysShown = !rec || matchesLabelFilter(rec);
+                    if (normalized === 'post_detected' && cbNow && staysShown) {{
+                        // 選択に入れるのはラベルを付けた1件だけ（同時刻の組の相手は巻き込まない）
+                        selectedDetectionIds.add(key);
+                        cbNow.checked = true;
+                        cbNow.closest('.detection-item')?.classList.add('sel-selected');
+                    }} else if (cbNow) {{
+                        // 「流星」にした、または一覧から外れる検出は、連動で入った同時刻の組ごと選択から外す
+                        cbNow.checked = false;
+                        cbNow.closest('.detection-item')?.classList.remove('sel-selected');
+                        toggleSelectItem(key, false);
+                    }} else {{
+                        selectedDetectionIds.delete(key);
                     }}
+                    updateSelectDeleteButton();
+                    // 絞り込みの条件から外れた検出は、すぐ一覧から外す（残すと全選択で一緒に削除される）
+                    if (!staysShown) renderSelectedDetections();
                 }}
             }})
             .catch((err) => {{
@@ -3427,7 +3454,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         let detectionCountsByDate = {{}};
         let detectionAvailableYears = [];
         let detectionCalendarRange = 'current';
-        let selectedDetectionDate = '';
+        let selectedDetectionDate = ''; // 日表示は YYYY-MM-DD、月表示は YYYY-MM
+        let detectionViewUnit = 'day'; // 'day' | 'month'
+        let detectionLabelFilter = 'all'; // 'all' | 'detected' | 'post_detected' | 'unlabeled'
         let selectedDetectionIds = new Set(); // "camera::id" または "manual::path" 形式
         let suspectMode = false; // 印付き一覧モード（自動判定：流星でないかも・未ラベル）
         let inspectionPollTimer = null;
@@ -3460,7 +3489,16 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
 
         function dateLabel(dateStr) {{
             const [y, m, d] = dateStr.split('-').map(Number);
-            return `${{y}}年${{m}}月${{d}}日`;
+            return d ? `${{y}}年${{m}}月${{d}}日` : `${{y}}年${{m}}月`;
+        }}
+
+        const detectionLabelFilterNames = {{ detected: '流星', post_detected: 'それ以外', unlabeled: '未ラベル' }};
+
+        function matchesLabelFilter(d) {{
+            if (detectionLabelFilter === 'all') return true;
+            if (d.source_type === 'manual_recording') return false;
+            if (detectionLabelFilter === 'unlabeled') return !d.labeled;
+            return d.labeled && d.label === detectionLabelFilter;
         }}
 
         function monthLabel(year, monthIndex) {{
@@ -3577,8 +3615,9 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                         `<button type="button" class="${{classes.join(' ')}}" data-date="${{dateStr}}" data-count-label="${{count}}件" title="${{count > 0 ? `${{dateLabel(dateStr)}}: ${{count}}件` : dateLabel(dateStr)}}">${{day}}</button>`
                     );
                 }}
+                const monthKey = `${{year}}-${{String(month + 1).padStart(2, '0')}}`;
                 return `
-                    <div class="calendar-month">
+                    <div class="calendar-month${{monthKey === selectedDetectionDate ? ' selected' : ''}}">
                         <div class="calendar-month-title">${{monthLabel(year, month)}}</div>
                         <div class="calendar-weekdays">${{weekdays.map((d) => `<span>${{d}}</span>`).join('')}}</div>
                         <div class="calendar-days">${{dayCells.join('')}}</div>
@@ -3589,7 +3628,8 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             gridEl.querySelectorAll('.calendar-day').forEach((btn) => {{
                 btn.addEventListener('click', () => {{
                     exitSuspectMode();
-                    selectedDetectionDate = btn.dataset.date || '';
+                    const dateStr = btn.dataset.date || '';
+                    selectedDetectionDate = detectionViewUnit === 'month' ? dateStr.slice(0, 7) : dateStr;
                     renderDetectionCalendar();
                     renderSelectedDetections();
                 }});
@@ -3609,7 +3649,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 return;
             }}
             const dateItems = detectionRecords
-                .filter((d) => suspectMode ? (d.auto_suspect && !d.labeled) : d.time.startsWith(selectedDetectionDate))
+                .filter((d) => suspectMode ? (d.auto_suspect && !d.labeled) : (d.time.startsWith(selectedDetectionDate) && matchesLabelFilter(d)))
                 .sort((a, b) => b.time.localeCompare(a.time));
             // 画面に出ていない検出（別の日付・削除済み・別の端末で「流星」にした等）を選択から外す
             const shownKeys = new Set(dateItems.map((d) => d.source_type === 'manual_recording' ? `manual::${{d.mp4}}` : `${{d.camera}}::${{d.id}}`));
@@ -3620,9 +3660,10 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
                 : '';
             titleEl.innerHTML = suspectMode
                 ? `${{suspectTitle}} ${{dateItems.length}} 件 ${{exitBtn}}`
-                : `${{dateLabel(selectedDetectionDate)}} の検出`;
+                : `${{dateLabel(selectedDetectionDate)}} の検出${{detectionLabelFilter === 'all' ? '' : `（${{detectionLabelFilterNames[detectionLabelFilter]}}）`}}`;
             if (dateItems.length === 0) {{
-                const emptyText = suspectMode ? '印の付いた未ラベルの検出はありません。' : 'この日の検出はありません。';
+                const emptyText = suspectMode ? '印の付いた未ラベルの検出はありません。'
+                    : `${{detectionViewUnit === 'month' ? 'この月' : 'この日'}}の${{detectionLabelFilter === 'all' ? '' : '該当する'}}検出はありません。`;
                 listEl.innerHTML = `<div class="detection-item" style="color:#94a3b8">${{emptyText}}</div>`;
                 return;
             }}
@@ -3718,11 +3759,11 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         function syncSelectedDetectionDate() {{
-            if (selectedDetectionDate && detectionCountsByDate[selectedDetectionDate]) {{
+            const dates = Object.keys(detectionCountsByDate).sort((a, b) => b.localeCompare(a));
+            if (selectedDetectionDate && dates.some((dateStr) => dateStr.startsWith(selectedDetectionDate))) {{
                 return;
             }}
-            const dates = Object.keys(detectionCountsByDate).sort((a, b) => b.localeCompare(a));
-            selectedDetectionDate = dates[0] || '';
+            selectedDetectionDate = detectionViewUnit === 'month' ? (dates[0] || '').slice(0, 7) : (dates[0] || '');
         }}
 
         function syncSelectedDateToCalendarRange() {{
@@ -3732,7 +3773,7 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
             const visibleDates = Object.keys(detectionCountsByDate)
                 .filter((dateStr) => isDateInVisibleCalendar(dateStr))
                 .sort((a, b) => b.localeCompare(a));
-            selectedDetectionDate = visibleDates[0] || '';
+            selectedDetectionDate = detectionViewUnit === 'month' ? (visibleDates[0] || '').slice(0, 7) : (visibleDates[0] || '');
         }}
 
         function applyDetectionData(data) {{
@@ -3990,6 +4031,34 @@ def render_dashboard_html(cameras, version, server_start_time, page_mode="detect
         }}
 
         function setupDetectionCalendarControls() {{
+            document.querySelectorAll('#detection-unit-switch .range-btn').forEach((btn) => {{
+                btn.addEventListener('click', () => {{
+                    detectionViewUnit = btn.dataset.unit || 'day';
+                    document.querySelectorAll('#detection-unit-switch .range-btn').forEach((b) => b.classList.toggle('active', b === btn));
+                    exitSuspectMode();
+                    if (detectionViewUnit === 'month') {{
+                        selectedDetectionDate = selectedDetectionDate.slice(0, 7);
+                    }} else {{
+                        // 月から日に戻すときは、その月で検出のある最新の日を選ぶ
+                        const month = selectedDetectionDate;
+                        selectedDetectionDate = Object.keys(detectionCountsByDate)
+                            .filter((dateStr) => dateStr.startsWith(month))
+                            .sort((a, b) => b.localeCompare(a))[0] || '';
+                    }}
+                    syncSelectedDetectionDate();
+                    syncSelectedDateToCalendarRange();
+                    renderDetectionCalendar();
+                    renderSelectedDetections();
+                }});
+            }});
+            document.querySelectorAll('#detection-label-filter .range-btn').forEach((btn) => {{
+                btn.addEventListener('click', () => {{
+                    detectionLabelFilter = btn.dataset.filter || 'all';
+                    document.querySelectorAll('#detection-label-filter .range-btn').forEach((b) => b.classList.toggle('active', b === btn));
+                    exitSuspectMode();
+                    renderSelectedDetections();
+                }});
+            }});
             document.querySelectorAll('#detection-range-switch .range-btn').forEach((btn) => {{
                 btn.addEventListener('click', () => {{
                     detectionCalendarRange = btn.dataset.range || 'current';
